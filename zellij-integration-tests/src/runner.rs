@@ -316,6 +316,19 @@ impl BackgroundTestSession {
         }
     }
 
+    pub fn attach_pane(self, pane_id: u32, size: Size) -> TestSession {
+        let ctx = self.session_context;
+        let client = attach_pane_client(
+            &ctx.session_name,
+            &ctx.cli_args,
+            &ctx.config,
+            &ctx.config_options,
+            pane_id,
+            size,
+        );
+        ctx.into_session(client)
+    }
+
     pub fn attach_focusing(self, size: Size, pane_id_to_focus: Option<(u32, bool)>) -> TestSession {
         let (fake_client_os_api, fake_client_handle) = FakeClientOsApi::new(size, None);
         let client_thread = spawn_focusing_client_thread(
@@ -444,6 +457,39 @@ fn referenced_contents_files(layout: &str) -> impl Iterator<Item = &str> {
             let rest = &layout[start + marker.len()..];
             rest.find('"').map(|end| &rest[..end])
         })
+}
+
+fn attach_pane_client(
+    session_name: &str,
+    cli_args: &CliArgs,
+    config: &zellij_utils::input::config::Config,
+    config_options: &Options,
+    pane_id: u32,
+    size: Size,
+) -> TestClient {
+    use clap::Parser;
+
+    let (fake_client_os_api, fake_client_handle) = FakeClientOsApi::new(size, None);
+    let mut cli_args = cli_args.clone();
+    cli_args.command = CliArgs::parse_from([
+        "zellij",
+        "attach",
+        session_name,
+        "--pane",
+        &pane_id.to_string(),
+    ])
+    .command;
+    let thread = spawn_client_thread(
+        fake_client_os_api,
+        cli_args,
+        config.clone(),
+        config_options.clone(),
+        ClientInfo::Attach(session_name.to_owned(), config_options.clone()),
+    );
+    TestClient {
+        fake_client_handle,
+        thread: Some(thread),
+    }
 }
 
 fn spawn_client_thread(
@@ -902,29 +948,14 @@ impl TestSession {
     }
 
     pub fn attach_pane(&self, pane_id: u32, size: Size) -> TestClient {
-        use clap::Parser;
-
-        let (fake_client_os_api, fake_client_handle) = FakeClientOsApi::new(size, None);
-        let mut cli_args = self.cli_args.clone();
-        cli_args.command = CliArgs::parse_from([
-            "zellij",
-            "attach",
+        attach_pane_client(
             &self.session_name,
-            "--pane",
-            &pane_id.to_string(),
-        ])
-        .command;
-        let thread = spawn_client_thread(
-            fake_client_os_api,
-            cli_args,
-            self.config.clone(),
-            self.config_options.clone(),
-            ClientInfo::Attach(self.session_name.clone(), self.config_options.clone()),
-        );
-        TestClient {
-            fake_client_handle,
-            thread: Some(thread),
-        }
+            &self.cli_args,
+            &self.config,
+            &self.config_options,
+            pane_id,
+            size,
+        )
     }
 
     pub fn attach_watcher(&self, size: Size) -> TestClient {

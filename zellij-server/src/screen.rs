@@ -5919,8 +5919,15 @@ impl Screen {
             }
 
             if has_bell {
+                // A pane attachment may own the active tab in a background session.
+                // Its bell is delivered below, using the originating pane.
+                let session_clients = self
+                    .active_tab_ids
+                    .keys()
+                    .copied()
+                    .filter(|client| !self.pane_clients.contains_key(client));
                 output.add_post_vte_instruction_to_multiple_clients(
-                    self.active_tab_ids.keys().copied(),
+                    session_clients,
                     "\u{7}", // ANSI BEL
                 );
             }
