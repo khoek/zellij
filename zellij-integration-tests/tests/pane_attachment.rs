@@ -64,6 +64,20 @@ fn application_pane_renders_normal_and_alternate_screens_without_session_control
         grid.contains("Application prompt")
     });
 
+    terminal.disable_echo();
+    for (mode, label, expected) in [
+        ("\x1b[>1u", "Enhanced", b"\x1b[106;5u\r!".as_slice()),
+        ("\x1b[<u", "Legacy", b"\n\r!".as_slice()),
+    ] {
+        terminal.output(format!("{mode}{label}").as_bytes());
+        attachment.wait_until("keyboard mode changed", |grid| grid.contains(label));
+        let before = terminal.stdin_bytes().len();
+        attachment.send_stdin(b"\n\r!");
+        let input =
+            terminal.wait_for_stdin("Ctrl+J then Enter", |bytes| bytes[before..].ends_with(b"!"));
+        assert_eq!(&input[before..], expected);
+    }
+
     assert!(!attachment
         .raw_bytes()
         .windows(NESTED_FRAME_HEADER.len())

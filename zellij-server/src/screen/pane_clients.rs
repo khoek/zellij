@@ -2,6 +2,7 @@ use super::Screen;
 use crate::output::Output;
 use crate::panes::PaneId;
 use crate::{ClientId, ServerInstruction};
+use zellij_utils::data::{BareKey, KeyWithModifier};
 use zellij_utils::errors::prelude::*;
 use zellij_utils::ipc::{ExitReason, ServerToClientMsg};
 use zellij_utils::pane_mirror::MirrorInput;
@@ -87,6 +88,13 @@ impl Screen {
                 raw_bytes,
                 is_kitty_keyboard_protocol,
             } => {
+                // Termwiz decodes both LF and CR as Enter. Pane attachments bypass the
+                // session keybindings that recover Ctrl+J before Kitty encoding.
+                let key = if !is_kitty_keyboard_protocol && raw_bytes == b"\n" {
+                    KeyWithModifier::new(BareKey::Char('j')).with_ctrl_modifier()
+                } else {
+                    key
+                };
                 tab.write_to_pane_id(
                     &Some(key),
                     raw_bytes,

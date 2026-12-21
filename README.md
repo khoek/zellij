@@ -87,6 +87,8 @@ That being said - no-one will stop you from using it (and bug reports involving 
 pane. A bare numeric pane ID is also accepted. This view displays the application's contents
 without session bars or pane frames and sends application input directly to that pane. Other
 clients can attach to the session normally and navigate all of its tabs.
+When an application enables the Kitty keyboard protocol, the attachment preserves
+Ctrl+J (line feed) separately from Enter (carriage return) on legacy terminals.
 
 A never-started suspended command starts after the attachment is established. The attachment
 returns the command's exit status when it finishes, or a nonzero status if its pane is removed.
