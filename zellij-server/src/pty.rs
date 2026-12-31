@@ -15,7 +15,10 @@ use crate::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use tokio::task::JoinHandle;
 use zellij_utils::{
     data::{
@@ -33,6 +36,7 @@ use zellij_utils::{
         },
     },
     pane_size::Size,
+    session_events::CliEvent,
     session_serialization,
 };
 
@@ -41,6 +45,9 @@ pub type TabIndex = u32;
 
 const ORIGIN_PANE_ID_ENV_VAR: &str = "ZELLIJ_ORIGIN_PANE_ID";
 const PANE_ID_ENV_VAR: &str = "ZELLIJ_PANE_ID";
+// An editor command that hands the file to another process and returns (`code` without
+// `--wait`) closes its pane before that process has read the file
+const SCROLLBACK_DUMP_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn pane_env_with_origin(pane_env: &PaneEnv, origin_pane_id: Option<PaneId>) -> PaneEnv {
     let mut pane_env = pane_env.clone();
@@ -252,9 +259,14 @@ pub(crate) struct Pty {
     terminals_with_prompt_markers: HashSet<u32>,
     terminals_with_shell_cwd: HashSet<u32>,
     resurrect_commands: HashMap<u32, ResurrectCommand>,
+    session_id: Option<String>,
+    scrollback_dumps: HashMap<u32, PathBuf>, // editor terminal_id => the scrollback dump it edits
+    closed_scrollback_dumps: Arc<std::sync::Mutex<HashSet<PathBuf>>>, // waiting to be deleted
+    scrollback_dump_grace_period: std::time::Duration,
 }
 
 pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: String) -> Result<()> {
+    pty.set_session_id(&session_id);
     loop {
         let (event, mut err_ctx) = pty.bus.recv().expect("failed to receive event on channel");
         err_ctx.add_call(ContextType::Pty((&event).into()));
@@ -271,6 +283,7 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
             ) => {
                 let err_context =
                     || format!("failed to spawn terminal for {:?}", client_or_tab_index);
+                let (terminal_action, default_shell_cwd) = take_default_shell_cwd(terminal_action);
 
                 let (hold_on_close, run_command, pane_title, open_file_payload) =
                     match &terminal_action {
@@ -304,6 +317,8 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                     )),
                     _ => None,
                 };
+                let terminal_action =
+                    pty.with_default_shell_cwd(terminal_action, default_shell_cwd);
                 match pty
                     .spawn_terminal(terminal_action, client_or_tab_index, origin_pane_id)
                     .with_context(err_context)
@@ -413,6 +428,7 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                         client_id_tab_index_or_pane_id
                     )
                 };
+                let (terminal_action, default_shell_cwd) = take_default_shell_cwd(terminal_action);
                 let (hold_on_close, run_command, pane_title) = match &terminal_action {
                     Some(TerminalAction::RunCommand(run_command)) => (
                         run_command.hold_on_close,
@@ -436,6 +452,8 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                     )),
                     _ => None,
                 };
+                let terminal_action =
+                    pty.with_default_shell_cwd(terminal_action, default_shell_cwd);
                 match pty
                     .spawn_terminal(
                         terminal_action,
@@ -499,30 +517,7 @@ pub(crate) fn pty_thread_main(mut pty: Pty, layout: Box<Layout>, session_id: Str
                 client_tab_index_or_pane_id,
                 _completion_tx,
             ) => {
-                let err_context = || format!("failed to open in-place editor for client");
-
-                match pty.spawn_terminal(
-                    Some(TerminalAction::OpenFile(OpenFilePayload::new(
-                        temp_file,
-                        line_number,
-                        None,
-                    ))),
-                    client_tab_index_or_pane_id,
-                    None,
-                ) {
-                    Ok((pid, _starts_held)) => {
-                        pty.bus
-                            .senders
-                            .send_to_screen(ScreenInstruction::OpenInPlaceEditor(
-                                PaneId::Terminal(pid),
-                                client_tab_index_or_pane_id,
-                            ))
-                            .with_context(err_context)?;
-                    },
-                    Err(e) => {
-                        Err::<(), _>(e).with_context(err_context).non_fatal();
-                    },
-                }
+                pty.open_in_place_editor(temp_file, line_number, client_tab_index_or_pane_id)?;
             },
             PtyInstruction::UpdateActivePane(pane_id, client_id) => {
                 pty.set_active_pane(pane_id, client_id);
@@ -1027,6 +1022,10 @@ impl Pty {
             terminals_with_prompt_markers: HashSet::new(),
             terminals_with_shell_cwd: HashSet::new(),
             resurrect_commands: HashMap::new(),
+            session_id: None,
+            scrollback_dumps: HashMap::new(),
+            closed_scrollback_dumps: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            scrollback_dump_grace_period: SCROLLBACK_DUMP_GRACE_PERIOD,
         }
     }
     pub fn get_default_terminal(
@@ -1067,6 +1066,16 @@ impl Pty {
                 })
             },
         }
+    }
+    /// Puts back a default shell request split off by [`take_default_shell_cwd`], once the pane's
+    /// title and record of what it runs have been worked out as for any new pane.
+    fn with_default_shell_cwd(
+        &self,
+        terminal_action: Option<TerminalAction>,
+        default_shell_cwd: Option<PathBuf>,
+    ) -> Option<TerminalAction> {
+        terminal_action
+            .or_else(|| default_shell_cwd.map(|cwd| self.get_default_terminal(Some(cwd), None)))
     }
     fn cwd_of_pane(&self, pane_id: &PaneId) -> Option<PathBuf> {
         match pane_id {
@@ -1983,12 +1992,68 @@ impl Pty {
             Some(Run::Plugin(_)) => Ok(None),
         }
     }
+    fn open_in_place_editor(
+        &mut self,
+        scrollback_dump: PathBuf,
+        line_number: Option<usize>,
+        client_tab_index_or_pane_id: ClientTabIndexOrPaneId,
+    ) -> Result<()> {
+        let err_context = || format!("failed to open in-place editor for client");
+
+        match self.spawn_terminal(
+            Some(TerminalAction::OpenFile(OpenFilePayload::new(
+                scrollback_dump.clone(),
+                line_number,
+                None,
+            ))),
+            client_tab_index_or_pane_id,
+            None,
+        ) {
+            Ok((pid, _starts_held)) => {
+                self.scrollback_dumps.insert(pid, scrollback_dump);
+                self.bus
+                    .senders
+                    .send_to_screen(ScreenInstruction::OpenInPlaceEditor(
+                        PaneId::Terminal(pid),
+                        client_tab_index_or_pane_id,
+                    ))
+                    .with_context(err_context)?;
+            },
+            Err(e) => {
+                delete_scrollback_dump(&scrollback_dump);
+                Err::<(), _>(e).with_context(err_context).non_fatal();
+            },
+        }
+        Ok(())
+    }
+    fn delete_scrollback_dump_after_grace_period(&self, scrollback_dump: PathBuf) {
+        self.closed_scrollback_dumps
+            .lock()
+            .unwrap()
+            .insert(scrollback_dump.clone());
+        let closed_scrollback_dumps = self.closed_scrollback_dumps.clone();
+        let grace_period = self.scrollback_dump_grace_period;
+        async_runtime().spawn(async move {
+            tokio::time::sleep(grace_period).await;
+            // at the end of the session, the dump is deleted without waiting
+            if closed_scrollback_dumps
+                .lock()
+                .unwrap()
+                .remove(&scrollback_dump)
+            {
+                delete_scrollback_dump(&scrollback_dump);
+            }
+        });
+    }
     pub fn close_pane(&mut self, id: PaneId) -> Result<()> {
         let err_context = || format!("failed to close for pane {id:?}");
         match id {
             PaneId::Terminal(id) => {
                 if let Some(handle) = self.task_handles.remove(&id) {
                     handle.abort();
+                }
+                if let Some(scrollback_dump) = self.scrollback_dumps.remove(&id) {
+                    self.delete_scrollback_dump_after_grace_period(scrollback_dump);
                 }
                 if let Some(child_pid) = self.id_to_child_pid.remove(&id) {
                     let err_context = || format!("failed to kill child processes for pane {id}");
@@ -2374,6 +2439,7 @@ impl Pty {
                             None,
                             Event::CwdChanged(pane_id.into(), cwd.clone(), focused_client_ids),
                         )]));
+                    self.notify_event_subscribers_of_cwd(pane_id, cwd);
                     self.terminal_cwds.insert(*terminal_id, cwd.clone());
                     if self.session_context_pane == Some(pane_id) {
                         self.report_session_context(ContextTrigger::FolderChanged);
@@ -2443,6 +2509,17 @@ impl Pty {
                 let _ = self
                     .bus
                     .senders
+                    .send_to_screen(ScreenInstruction::NotifyEventSubscribers(
+                        CliEvent::PaneCommandChanged {
+                            pane_id: pane_id.into(),
+                            tab_id: None,
+                            command: command.clone(),
+                            is_foreground,
+                        },
+                    ));
+                let _ = self
+                    .bus
+                    .senders
                     .send_to_plugin(PluginInstruction::Update(vec![(
                         None,
                         None,
@@ -2468,6 +2545,34 @@ impl Pty {
         self.default_editor = default_editor;
         self.post_command_discovery_hook = post_command_discovery_hook;
         self.pane_env = pane_env;
+        self.add_session_id_to_pane_env();
+    }
+
+    pub fn set_session_id(&mut self, session_id: &str) {
+        self.session_id = (!session_id.is_empty()).then(|| session_id.to_owned());
+        self.add_session_id_to_pane_env();
+    }
+
+    fn add_session_id_to_pane_env(&mut self) {
+        if let Some(session_id) = &self.session_id {
+            self.pane_env.insert(
+                zellij_utils::envs::SESSION_ID_ENV_KEY.to_owned(),
+                Some(session_id.clone()),
+            );
+        }
+    }
+
+    fn notify_event_subscribers_of_cwd(&self, pane_id: PaneId, cwd: &Path) {
+        let _ = self
+            .bus
+            .senders
+            .send_to_screen(ScreenInstruction::NotifyEventSubscribers(
+                CliEvent::PaneCwdChanged {
+                    pane_id: pane_id.into(),
+                    tab_id: None,
+                    cwd: cwd.display().to_string(),
+                },
+            ));
     }
 
     pub fn notify_cwd_from_osc7(&mut self, terminal_id: u32, path: PathBuf) {
@@ -2491,6 +2596,7 @@ impl Pty {
                     None,
                     Event::CwdChanged(pane_id.into(), path.clone(), focused_client_ids),
                 )]));
+            self.notify_event_subscribers_of_cwd(pane_id, &path);
             self.terminal_cwds.insert(terminal_id, path);
             if self.session_context_pane == Some(pane_id) {
                 self.report_session_context(ContextTrigger::FolderChanged);
@@ -2647,6 +2753,33 @@ impl Drop for Pty {
                 .with_context(|| format!("failed to close pane for pid {id}"))
                 .fatal();
         }
+        // the dumps of editors still open, and of those closed within the grace period
+        let closed_scrollback_dumps: Vec<PathBuf> = self
+            .closed_scrollback_dumps
+            .lock()
+            .unwrap()
+            .drain()
+            .collect();
+        for scrollback_dump in self
+            .scrollback_dumps
+            .drain()
+            .map(|(_, scrollback_dump)| scrollback_dump)
+            .chain(closed_scrollback_dumps)
+        {
+            delete_scrollback_dump(&scrollback_dump);
+        }
+    }
+}
+
+fn delete_scrollback_dump(scrollback_dump: &Path) {
+    if let Err(e) = std::fs::remove_file(scrollback_dump) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::warn!(
+                "failed to delete scrollback dump {:?}: {}",
+                scrollback_dump,
+                e
+            );
+        }
     }
 }
 
@@ -2672,6 +2805,22 @@ fn send_command_not_found_to_screen(
         ))
         .with_context(err_context)?;
     Ok(())
+}
+
+/// Splits a request for the default shell in a given folder (`new-pane --cwd` without a
+/// command, when no default shell is configured) into no action and that folder.
+///
+/// The pane then gets the title and the record of what it runs that any new pane gets, rather
+/// than those of a command pane with an empty command.
+fn take_default_shell_cwd(
+    terminal_action: Option<TerminalAction>,
+) -> (Option<TerminalAction>, Option<PathBuf>) {
+    match terminal_action {
+        Some(TerminalAction::RunCommand(command)) if command.requests_default_shell() => {
+            (None, command.cwd)
+        },
+        terminal_action => (terminal_action, None),
+    }
 }
 
 pub fn get_default_shell() -> PathBuf {

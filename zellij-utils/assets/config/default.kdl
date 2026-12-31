@@ -40,6 +40,7 @@ plugins {
     configuration location="zellij:configuration"
     plugin-manager location="zellij:plugin-manager"
     about location="zellij:about"
+    devtools location="zellij:devtools"
     context-menu location="zellij:context-menu"
     prompt location="zellij:prompt"
 }
@@ -76,6 +77,7 @@ context_menu {
         item "Rename pane…" { StartRenamePaneByPaneId; }
         item "Fullscreen" toggled_label="Exit fullscreen" { ToggleFocusFullscreenByPaneId; }
         item "Make floating" toggled_label="Make tiled" { TogglePaneEmbedOrFloatingByPaneId; }
+        item "Show titles in a row" toggled_label="Show titles in a column" { ToggleStackListOrientationByPaneId; }
         separator
         item "Watch pane" toggled_label="Stop watching" { WatchPaneByPaneId; }
         item "Mute pane" toggled_label="Unmute pane" { MutePaneByPaneId; }
@@ -155,7 +157,9 @@ context_menu {
 
 // Bars a new session starts with hidden: "none" (Default), "all", or bar names
 // separated by commas, eg. "tab-bar,status-bar". Hidden bars come back with the
-// "Show bars" right-click menu item or the ToggleBars action.
+// "Show bars" right-click menu item or the ToggleBars action. A ToggleBars
+// action without bar names hides every bar the next time it hides; to toggle
+// only the bars set here, name them, eg. ToggleBars "status-bar".
 //
 // bars_hidden_on_start "all"
 
@@ -171,10 +175,11 @@ context_menu {
 //
 // mode_hints_when_bars_hidden false
 
-// The key that stops typing into a live view of a pane (in the inbox or a
-// mirror) and gives the keys back to the plugin showing it. A key repeated,
-// eg. "Esc Esc", must be pressed twice in a row.
-// Default: the key that opens the inbox, F9 if there is none
+// An extra key that stops typing into a live view of a pane (in the inbox or a
+// mirror) and gives the keys back to the plugin showing it. Alt Enter, the
+// inbox key or a click outside always do it. A key repeated, eg. "Esc Esc",
+// must be pressed twice in a row.
+// Default: not set
 //
 // live_view_release_key "Ctrl Alt Home"
 
@@ -439,6 +444,12 @@ context_menu {
 //
 // grapheme_clusters false
 
+// Only announce this session to the terminal it runs in once that terminal identifies itself as Zellij
+// This is relevant for nested sessions.
+// Default: true
+//
+// nested_session_host_check false
+
 // Whether a focused mirror of a pane in this session may resize that pane's program to the mirror's size, and whether new mirrors opened in this session resize their source pane by default
 // Default: true
 //
@@ -540,11 +551,24 @@ context_menu {
 //
 // stacked_pane_list false
 
+// Whether new stacks show their titles in a column (vertical) or in a row (horizontal)
+// Options:
+//   - vertical (Default)
+//   - horizontal
+//
+// stacked_pane_list_orientation "horizontal"
+
 // Whether to show release notes on first version run
 // (Requires restart)
 // Default: true
 //
 // show_release_notes false
+
+// Whether to offer the desktop integration setup screen when a new session starts
+// (Requires restart)
+// Default: true
+//
+// show_setup_screen false
 
 // Whether to enable mouse hover effects and pane grouping functionality
 // Default: true
@@ -589,7 +613,7 @@ context_menu {
 //
 // osc8_hyperlinks false
 
-// A command to run (will be wrapped with sh -c and provided the RESURRECT_COMMAND env variable)
+// A command to run (will be wrapped with sh -c, or cmd /C on Windows, and provided the RESURRECT_COMMAND env variable)
 // after Zellij attempts to discover a command inside a pane when resurrecting sessions, the STDOUT
 // of this command will be used instead of the discovered RESURRECT_COMMAND
 // can be useful for removing wrappers around commands
@@ -620,6 +644,17 @@ context_menu {
 //
 // show_startup_tips false
 
+// Whether diagnostics (DevTools, zellij action dump-diagnostics) leave out
+// text from outside Zellij: plugins' arguments, paths, URLs, file names and
+// error details, which stay in Zellij's log, and in DevTools pane titles and
+// tab names. A plugin's own file name or alias remains: check it before
+// sharing a report publicly. Off, every diagnostics reader sees full details,
+// of errors logged earlier too: turn it off only to investigate locally. It
+// is the session's: on while any attached client turns it on.
+// Default: true
+//
+// redact_diagnostics false
+
 // Whether to flash pane and tab frames (and add a [!] suffix) when a terminal bell rings
 // Default: true
 //
@@ -649,6 +684,8 @@ context_menu {
 // The first matching rule decides the order; within a rule, running sessions come first,
 // then the most recently used
 // Facts: directory, git_repo, git_branch, git_worktree, hostname, or a custom `fact`
+// A custom fact's command runs in the session's folder with sh -c, or cmd /C on Windows
+// (where variables are written %PROJECT% instead of $PROJECT)
 // fact "project" command="echo $PROJECT" column="project" at="live"
 // script "~/.config/zellij/rank.sh" timeout_ms=300 hide_unlisted=false
 // record "~/.config/zellij/record.sh"
@@ -715,6 +752,13 @@ web_client {
 //     // configuration. An unresolvable family falls back to the built-in font.
 //     font "Iosevka Term"
 //
+//     // Families for bold, italic and bold italic text, each in place of the
+//     // font family's own face for that style. A style without one keeps the
+//     // font family's face, and so does one whose family does not resolve.
+//     font_bold "Iosevka Term"
+//     font_italic "Iosevka Term"
+//     font_bold_italic "Iosevka Term"
+//
 //     // Font size in points, as other terminals measure it
 //     font_size 12
 //
@@ -725,6 +769,13 @@ web_client {
 //     // Whether the font's ligatures are formed, so that sequences like -> or
 //     // != are drawn as one shape.
 //     ligatures true
+//
+//     // Reorder and shape right-to-left text: "ltr" keeps each row's base
+//     // direction left-to-right (so prompts and tables stay put), "auto"
+//     // detects direction from the first strong character, and "off" disables
+//     // BiDi for programs that already output text in visual order (such as
+//     // Neovim in Arabic mode).
+//     bidi "ltr"
 //
 //     // Weight of the regular face: a number from 100 to 900, or one of
 //     // "thin", "extralight", "light", "regular", "medium", "semibold",
@@ -891,6 +942,16 @@ web_client {
 //     // system's Acrylic material, which shows only while the window is focused.
 //     blur false
 //
+//     // Whether the window has a titlebar and borders. When off, drag an edge
+//     // of the window to resize it.
+//     // (Requires restart)
+//     window_decorations true
+//
+//     // Whether the titlebar is "light", "dark", or follows the "system"
+//     // setting (the default). On GNOME under Wayland, "light" or "dark" also
+//     // skips the start-up query that asks the desktop for its color scheme.
+//     titlebar_theme "system"
+//
 //     // Which Option key acts as Alt on macOS: "left" (the default), "right",
 //     // "both" or "none". The other one keeps typing characters such as å or ˙.
 //     // Ignored on other platforms.
@@ -946,9 +1007,7 @@ web_client {
 
 // Status of panes, tabs and sessions: the symbols on frames and tabs, the inbox,
 // and the desktop app's tray icon and notifications. Every key is optional.
-// To turn all of this off, set the first four keys below to false, startup_card
-// to "never", every desktop_notifications type to false (and session_indicator
-// false).
+// To turn all of this off, set `enabled false`.
 //
 // Each pane can also be set apart from this, from its right-click menu, the
 // pane mode keys or `zellij action`:
@@ -962,6 +1021,13 @@ web_client {
 //     unmuting shows its current state.
 //
 // attention {
+//     // Track what panes need and show it anywhere. When false, panes report
+//     // nothing: no markers, inbox, session card, counts in the session
+//     // indicator, tray badge or desktop notifications, and the watch and
+//     // mute entries leave the right-click menu. The other keys below only
+//     // apply when this is true.
+//     enabled true
+//
 //     // Show what a pane needs (approval, a failure, a finished command) in
 //     // its frame title.
 //     frame_markers true
@@ -983,6 +1049,11 @@ web_client {
 //
 //     // Seconds a successful command must run before it is reported as done.
 //     done_threshold_secs 10
+//
+//     // List commands as working once they run longer than
+//     // done_threshold_secs (off unless turned on). Commands that use the
+//     // full screen (vim, less, htop) or that you type into are left out.
+//     track_commands false
 //
 //     // Seconds of steady output before quiet detection applies.
 //     idle_activity_secs 10

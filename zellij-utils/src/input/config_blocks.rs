@@ -13,7 +13,7 @@ use super::keybind_presets::MousebindChanges;
 use super::layout::{RunPlugin, RunPluginOrAlias};
 use super::mousebinds::MouseBinding;
 use super::plugins::PluginAliases;
-use super::theme::{TerminalColors, Theme, Themes};
+use super::theme::{TerminalColors, Theme, Themes, TERMINAL_COLOR_NAMES};
 use crate::data::{
     ConfigBlocks, ContextMenuAction, ContextMenuEntry, EnvVarEntry, InputMode, KeyWithModifier,
     KeybindingEntry, KeybindingSource, KeybindsVec, MenuItemEntry, MenuSectionEntries, MouseTarget,
@@ -24,11 +24,12 @@ use crate::envs::EnvironmentVariables;
 use crate::home::get_theme_dir;
 use crate::kdl::{context_menu_item_to_kdl, load_plugins_from_kdl, theme_to_kdl};
 
-pub const THEME_STYLES: [&str; 14] = [
+pub const THEME_STYLES: [&str; 15] = [
     "text_unselected",
     "text_selected",
     "ribbon_unselected",
     "ribbon_selected",
+    "ribbon_hover",
     "table_title",
     "table_cell_unselected",
     "table_cell_selected",
@@ -49,6 +50,7 @@ pub const STYLE_COMPONENTS: [&str; 6] = [
     "emphasis_3",
 ];
 pub const MULTIPLAYER_COLOURS: &str = "multiplayer_user_colors";
+pub const TERMINAL_COLOURS: &str = "terminal_colors";
 pub const PLAYER_COLOURS: [&str; 10] = [
     "player_1",
     "player_2",
@@ -74,6 +76,36 @@ pub fn theme_slots() -> Vec<(&'static str, &'static str)> {
         slots.push((MULTIPLAYER_COLOURS, player));
     }
     slots
+}
+
+// A theme's terminal colours, as slots of their own `terminal_colors` block.
+pub fn terminal_colour_slots() -> Vec<(&'static str, &'static str)> {
+    TERMINAL_COLOR_NAMES
+        .iter()
+        .map(|name| (TERMINAL_COLOURS, *name))
+        .collect()
+}
+
+pub fn terminal_colour_texts(terminal_colors: Option<&TerminalColors>) -> Vec<String> {
+    (0..TERMINAL_COLOR_NAMES.len())
+        .map(|slot| {
+            terminal_colors
+                .and_then(|table| table.get(slot))
+                .map(|colour| colour_text(&colour))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+// None when no colour is set. A palette index is left out: the block refuses them.
+pub fn terminal_colors_from_texts(texts: &[String]) -> Option<TerminalColors> {
+    let mut table = TerminalColors::default();
+    for (slot, text) in texts.iter().take(TERMINAL_COLOR_NAMES.len()).enumerate() {
+        if let Some(colour @ PaletteColor::Rgb(_)) = parse_colour(text) {
+            table.set(slot, colour);
+        }
+    }
+    (table.declared() > 0).then_some(table)
 }
 
 pub fn colour_text(colour: &PaletteColor) -> String {
@@ -162,11 +194,13 @@ fn style_ref<'a>(styling: &'a Styling, style: &str) -> Option<&'a StyleDeclarati
 
 fn style_mut<'a>(styling: &'a mut Styling, style: &str) -> Option<&'a mut StyleDeclaration> {
     let frame_selected = styling.frame_selected;
+    let ribbon_hover = styling.ribbon_hover_style();
     match style {
         "text_unselected" => Some(&mut styling.text_unselected),
         "text_selected" => Some(&mut styling.text_selected),
         "ribbon_unselected" => Some(&mut styling.ribbon_unselected),
         "ribbon_selected" => Some(&mut styling.ribbon_selected),
+        "ribbon_hover" => Some(styling.ribbon_hover.get_or_insert(ribbon_hover)),
         "table_title" => Some(&mut styling.table_title),
         "table_cell_unselected" => Some(&mut styling.table_cell_unselected),
         "table_cell_selected" => Some(&mut styling.table_cell_selected),
@@ -220,7 +254,11 @@ pub fn slot_colour(styling: &Styling, style: &str, component: &str) -> Option<Pa
         let mut colours = styling.multiplayer_user_colors;
         return player_mut(&mut colours, component).copied();
     }
-    let mut declaration = *style_ref(styling, style)?;
+    let mut declaration = if style == "ribbon_hover" {
+        styling.ribbon_hover_style()
+    } else {
+        *style_ref(styling, style)?
+    };
     component_mut(&mut declaration, component).copied()
 }
 
@@ -232,6 +270,19 @@ pub fn set_slot_colour(styling: &mut Styling, style: &str, component: &str, colo
     };
     if let Some(target) = target {
         *target = colour;
+    }
+}
+
+pub fn copy_style(target: &mut Styling, source: &Styling, style: &str) {
+    match style {
+        MULTIPLAYER_COLOURS => target.multiplayer_user_colors = source.multiplayer_user_colors,
+        "frame_unselected" => target.frame_unselected = source.frame_unselected,
+        "ribbon_hover" => target.ribbon_hover = Some(source.ribbon_hover_style()),
+        _ => {
+            if let (Some(to), Some(from)) = (style_mut(target, style), style_ref(source, style)) {
+                *to = *from;
+            }
+        },
     }
 }
 
@@ -249,7 +300,20 @@ pub fn styling_colours(styling: &Styling) -> Vec<String> {
 pub fn styling_from_colours(colours: &[String]) -> Styling {
     let mut styling: Styling = DEFAULT_STYLES;
     styling.frame_unselected = None;
-    for ((style, component), text) in theme_slots().iter().zip(colours.iter()) {
+    let provided = |wanted: &str| {
+        theme_slots()
+            .iter()
+            .zip(colours.iter())
+            .any(|((style, _), text)| *style == wanted && parse_colour(text).is_some())
+    };
+    if provided("ribbon_unselected") || provided("ribbon_hover") {
+        styling.ribbon_hover = None;
+    }
+    // A new `frame_unselected` starts as a copy of `frame_selected`, which comes after it in the
+    // list: its colours are set last, so that it copies the theme's own.
+    let mut given: Vec<_> = theme_slots().into_iter().zip(colours.iter()).collect();
+    given.sort_by_key(|((style, _), _)| *style == "frame_unselected");
+    for ((style, component), text) in given {
         if let Some(colour) = parse_colour(text) {
             set_slot_colour(&mut styling, style, component, colour);
         }
@@ -339,7 +403,13 @@ pub fn menu_item_node(entry: &MenuItemEntry) -> Result<KdlNode, String> {
 }
 
 pub fn theme_node(theme: &ThemeEntry) -> KdlNode {
-    theme_to_kdl(&theme.name, &styling_from_colours(&theme.colours))
+    let mut node = theme_to_kdl(&theme.name, &styling_from_colours(&theme.colours));
+    if let Some(terminal_colors) = terminal_colors_from_texts(&theme.terminal_colors) {
+        node.ensure_children()
+            .nodes_mut()
+            .push(terminal_colors.to_kdl());
+    }
+    node
 }
 
 fn block_text(name: &str, nodes: Vec<KdlNode>) -> String {
@@ -583,6 +653,11 @@ pub fn theme_entries(
                 } else {
                     None
                 },
+                terminal_colors: if source == ThemeSource::BuiltIn {
+                    vec![]
+                } else {
+                    terminal_colour_texts(theme.terminal_colors.as_ref())
+                },
             }
         })
         .collect()
@@ -817,6 +892,37 @@ fn has_child_nodes(node: &KdlNode) -> bool {
         .unwrap_or(false)
 }
 
+// The themes a plugin's KDL gives, as it gives them.
+pub fn themes_in(kdl: &str) -> Themes {
+    let Ok(document) = kdl.parse::<KdlDocument>() else {
+        return Themes::default();
+    };
+    document
+        .nodes()
+        .iter()
+        .filter(|node| node.name().value() == "themes" && has_child_nodes(node))
+        .filter_map(|node| Themes::from_kdl(node, false).ok())
+        .fold(Themes::default(), |all, themes| all.merge(themes))
+}
+
+// A plugin built before `ThemeEntry` carried terminal colours gives its themes without them: a
+// theme given without a `terminal_colors` block keeps the one it had. An empty block removes it.
+pub fn keep_terminal_colours(given: &Themes, before: &Themes, after: &mut Themes) {
+    for (name, theme) in given.inner() {
+        let terminal_colors = match theme.terminal_colors {
+            None => before
+                .get_theme(name)
+                .and_then(|theme| theme.terminal_colors),
+            Some(table) if table.declared() == 0 => None,
+            Some(table) => Some(table),
+        };
+        if let Some(mut theme) = after.get_theme(name).copied() {
+            theme.terminal_colors = terminal_colors;
+            after.insert(name.clone(), theme);
+        }
+    }
+}
+
 pub fn replace_config_blocks(config: &mut Config, kdl: &str) -> Result<(), String> {
     let document: KdlDocument = kdl.parse().map_err(|e: kdl::KdlError| e.to_string())?;
     for node in document.nodes() {
@@ -841,7 +947,9 @@ pub fn replace_config_blocks(config: &mut Config, kdl: &str) -> Result<(), Strin
                 } else {
                     Themes::default()
                 };
+                let before = config.themes.clone();
                 copy_config_file_themes(&mut config.themes, &replacement);
+                keep_terminal_colours(&replacement, &before, &mut config.themes);
             },
             "context_menu" => {
                 config.context_menu = ContextMenuConfig::from_kdl(

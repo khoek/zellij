@@ -4,11 +4,11 @@ use std::path::PathBuf;
 
 use crate::{
     data::{BorderStyleOverride, LineStyle},
-    input::layout::PluginUserConfiguration,
     input::layout::{
         FloatingPaneLayout, Layout, LayoutConstraint, PercentOrFixed, Run, RunPluginOrAlias,
         SplitDirection, SplitSize, SwapFloatingLayout, SwapTiledLayout, TiledPaneLayout,
     },
+    input::{layout::PluginUserConfiguration, options::StackListOrientation},
     pane_size::{Constraint, PaneGeom},
 };
 
@@ -33,6 +33,7 @@ pub struct TabLayoutManifest {
 #[derive(Default, Debug, Clone)]
 pub struct PaneLayoutManifest {
     pub geom: PaneGeom,
+    pub stack_orientation: Option<StackListOrientation>,
     pub run: Option<Run>,
     pub cwd: Option<PathBuf>,
     pub is_borderless: bool,
@@ -60,10 +61,11 @@ pub fn serialize_session_layout(
             KdlValue::Bool(true),
         ));
     }
-    if let Some(global_cwd) = serialize_global_cwd(&global_layout_manifest.global_cwd) {
-        layout_node_children.nodes_mut().push(global_cwd);
-    }
-    match serialize_multiple_tabs(global_layout_manifest.tabs, &mut pane_contents) {
+    match serialize_multiple_tabs(
+        global_layout_manifest.tabs,
+        &global_layout_manifest.global_cwd,
+        &mut pane_contents,
+    ) {
         Ok(mut serialized_tabs) => {
             layout_node_children
                 .nodes_mut()
@@ -99,6 +101,7 @@ fn serialize_tab(
     is_focused: bool,
     hide_floating_panes: bool,
     attention_muted: bool,
+    cwd: &Option<PathBuf>,
     tiled_panes: &Vec<PaneLayoutManifest>,
     floating_panes: &Vec<PaneLayoutManifest>,
     pane_contents: &mut BTreeMap<String, String>,
@@ -112,6 +115,12 @@ fn serialize_tab(
             serialized_tab
                 .entries_mut()
                 .push(KdlEntry::new_prop("name", tab_name));
+            if let Some(cwd) = cwd {
+                serialized_tab.entries_mut().push(KdlEntry::new_prop(
+                    "cwd",
+                    escape_dollar_signs(&cwd.display().to_string()),
+                ));
+            }
             if is_focused {
                 serialized_tab
                     .entries_mut()
@@ -159,6 +168,7 @@ fn flatten_nested_stacks(mut layout: TiledPaneLayout) -> TiledPaneLayout {
         let only_child = layout.children.remove(0);
         layout.children = only_child.children;
         layout.external_children_index = only_child.external_children_index;
+        layout.stack_orientation = layout.stack_orientation.or(only_child.stack_orientation);
     }
     if layout.children_are_stacked && layout.children.iter().any(|c| !c.children.is_empty()) {
         layout.children_are_stacked = false;
@@ -446,6 +456,12 @@ fn serialize_tiled_layout_attributes(
         kdl_node
             .entries_mut()
             .push(KdlEntry::new_prop("stacked", KdlValue::Bool(true)));
+        if let Some(direction) = layout.stack_orientation {
+            kdl_node.entries_mut().push(KdlEntry::new_prop(
+                "stack_orientation",
+                direction.to_string(),
+            ));
+        }
     }
     if layout.is_expanded_in_stack && is_in_stack {
         kdl_node
@@ -577,14 +593,6 @@ fn serialize_start_suspended(command: &Option<String>, pane_node_children: &mut 
     }
 }
 
-fn serialize_global_cwd(global_cwd: &Option<PathBuf>) -> Option<KdlNode> {
-    global_cwd.as_ref().map(|cwd| {
-        let mut node = KdlNode::new("cwd");
-        node.push(escape_dollar_signs(&cwd.display().to_string()));
-        node
-    })
-}
-
 fn escape_dollar_signs(value: &str) -> String {
     value.replace('$', "$$")
 }
@@ -712,6 +720,7 @@ fn serialize_swap_floating_layouts(
 
 fn serialize_multiple_tabs(
     tabs: Vec<(String, TabLayoutManifest)>,
+    cwd: &Option<PathBuf>,
     pane_contents: &mut BTreeMap<String, String>,
 ) -> Result<Vec<KdlNode>, &'static str> {
     let mut serialized_tabs: Vec<KdlNode> = vec![];
@@ -724,6 +733,7 @@ fn serialize_multiple_tabs(
             tab_layout_manifest.is_focused,
             hide_floating_panes,
             tab_layout_manifest.attention_muted,
+            cwd,
             &tiled_panes,
             &floating_panes,
             pane_contents,
@@ -805,6 +815,7 @@ fn stack_layout_from_manifest(
                 .map(|p| tiled_pane_layout_from_manifest(Some(p), None))
                 .collect(),
             children_are_stacked: true,
+            stack_orientation: stacked_panes.iter().find_map(|pane| pane.stack_orientation),
             ..Default::default()
         })
     }
@@ -963,6 +974,11 @@ fn get_tiled_panes_layout_from_panegeoms(
         split_size,
         children,
         children_are_stacked,
+        stack_orientation: if children_are_stacked {
+            geoms.iter().find_map(|pane| pane.stack_orientation)
+        } else {
+            None
+        },
         ..Default::default()
     })
 }
@@ -1483,10 +1499,63 @@ mod tests {
     fn global_cwd() {
         let global_layout_manifest = GlobalLayoutManifest {
             global_cwd: Some(PathBuf::from("/path/to/m\"y/global cwd")),
+            tabs: vec![(
+                "tab".to_owned(),
+                TabLayoutManifest {
+                    tiled_panes: vec![PaneLayoutManifest {
+                        geom: round_trip_geom(0, 0, Dimension::fixed(10), Dimension::fixed(10)),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )],
             ..Default::default()
         };
         let kdl = serialize_session_layout(global_layout_manifest).unwrap();
         assert_snapshot!(kdl.0);
+    }
+
+    #[test]
+    fn global_cwd_is_not_applied_to_new_tab_template_after_round_trip() {
+        let default_layout = crate::input::layout::Layout::from_kdl(
+            "layout { pane; }",
+            Some("layout".to_owned()),
+            None,
+            None,
+        )
+        .unwrap();
+        let global_layout_manifest = GlobalLayoutManifest {
+            global_cwd: Some(PathBuf::from("/tmp/session-root")),
+            default_layout: Box::new(default_layout),
+            tabs: vec![(
+                "tab".to_owned(),
+                TabLayoutManifest {
+                    tiled_panes: vec![PaneLayoutManifest {
+                        geom: round_trip_geom(0, 0, Dimension::fixed(10), Dimension::fixed(10)),
+                        cwd: Some(PathBuf::from("sub")),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        };
+        let (kdl, layout) = serialize_and_parse(global_layout_manifest);
+        let (template_tiled, template_floating) = layout.new_tab();
+        assert!(
+            template_tiled
+                .extract_run_instructions()
+                .iter()
+                .all(|r| r.is_none()),
+            "new tab template should not carry a cwd:\n{}",
+            kdl
+        );
+        assert!(template_floating.iter().all(|f| f.run.is_none()));
+        let (_, tiled, _) = layout.tabs().into_iter().next().unwrap();
+        assert_eq!(
+            tiled.children[0].run,
+            Some(Run::Cwd(PathBuf::from("/tmp/session-root/sub")))
+        );
     }
 
     #[test]
@@ -2644,6 +2713,55 @@ mod tests {
     }
 
     #[test]
+    fn stack_orientations_survive_a_round_trip() {
+        for direction in [
+            StackListOrientation::Horizontal,
+            StackListOrientation::Vertical,
+        ] {
+            let panes = [
+                round_trip_geom(0, 0, Dimension::fixed(1), Dimension::fixed(10)),
+                round_trip_geom(0, 1, Dimension::fixed(10), Dimension::fixed(10)),
+            ]
+            .into_iter()
+            .map(|mut geom| {
+                geom.stacked = Some(0);
+                PaneLayoutManifest {
+                    geom,
+                    stack_orientation: Some(direction),
+                    ..Default::default()
+                }
+            })
+            .collect();
+            let manifest = GlobalLayoutManifest {
+                tabs: vec![(
+                    "stack".to_owned(),
+                    TabLayoutManifest {
+                        tiled_panes: panes,
+                        ..Default::default()
+                    },
+                )],
+                ..Default::default()
+            };
+            let (kdl, layout) = serialize_and_parse(manifest);
+            assert!(
+                kdl.contains(&format!("stack_orientation=\"{}\"", direction)),
+                "{}",
+                kdl
+            );
+            let mut directions = HashMap::new();
+            let mut space =
+                round_trip_geom(0, 0, Dimension::percent(100.0), Dimension::percent(100.0));
+            space.rows.set_inner(20);
+            space.cols.set_inner(20);
+            layout.tabs[0]
+                .1
+                .position_panes_in_space(&space, None, false, true, &mut directions)
+                .unwrap();
+            assert_eq!(directions.get(&0), Some(&direction));
+        }
+    }
+
+    #[test]
     fn dollar_signs_in_paths_survive_a_round_trip() {
         use crate::input::command::RunCommand;
         let pane_cwd = PathBuf::from("/tmp/routes/$programId+");
@@ -2690,7 +2808,7 @@ mod tests {
         let default_layout = crate::input::layout::Layout::from_kdl(
             r#"
             layout {
-                pane_template name="stack" stacked=true {
+                pane_template name="stack" stacked=true stack_orientation="horizontal" {
                     children
                 }
                 stack {
@@ -2721,6 +2839,16 @@ mod tests {
         let (template_tiled, _) = layout.template.unwrap();
         let stack = &template_tiled.children[0];
         assert!(stack.children_are_stacked, "{}", kdl);
+        assert_eq!(
+            stack.stack_orientation,
+            Some(StackListOrientation::Horizontal)
+        );
+        assert_eq!(
+            kdl.matches("stack_orientation=\"horizontal\"").count(),
+            2,
+            "{}",
+            kdl
+        );
         assert_eq!(stack.children.len(), 2, "{}", kdl);
         assert!(stack.children.iter().all(|c| c.children.is_empty()));
     }

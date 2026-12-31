@@ -357,6 +357,9 @@ message Action {
     ShowBarsAction show_bars = 191;
     HideBarByPaneIdAction hide_bar_by_pane_id = 192;
     PasteFromClipboardByPaneIdAction paste_from_clipboard_by_pane_id = 193;
+    ToggleStackListOrientationAction toggle_stack_list_orientation = 194;
+    ToggleStackListOrientationByPaneIdAction toggle_stack_list_orientation_by_pane_id = 195;
+    DumpDiagnosticsAction dump_diagnostics = 196;
   }
 }
 
@@ -393,6 +396,7 @@ message HalfPageScrollDownAction {}
 message ToggleFocusFullscreenAction {}
 message ToggleFocusNoUiFullscreenAction {}
 message TogglePaneFramesAction {}
+message ToggleStackListOrientationAction {}
 message SetPaneFrameStyleAction {
   string style = 1;
 }
@@ -449,6 +453,12 @@ message BreakPaneAction {}
 message BreakPaneRightAction {}
 message BreakPaneLeftAction {}
 message ListClientsAction {}
+message DumpDiagnosticsAction {
+  // Section wire numbers, as in plugin_api/diagnostics.proto. Empty means
+  // every section.
+  repeated int32 sections = 1;
+  bool output_json = 2;
+}
 message ListPanesAction {
   bool show_tab = 1;
   bool show_command = 2;
@@ -967,6 +977,7 @@ message ConnectToSession {
   optional string cwd = 5;
   reserved 6;
   optional SwitchContext switch_context = 7;
+  optional string remote_url = 8;
 }
 
 message SwitchSessionAction {
@@ -1091,6 +1102,7 @@ message TiledPaneLayout {
   optional BorderStyleOverride border_style = 16;
   optional bool attention_muted = 17;
   optional bool ignore_output = 18;
+  optional string stack_orientation = 19;
   // NOTE: run_instructions_to_ignore is not represented here because it's a field used only inside the server itself and not part of the server/client contract
 }
 
@@ -1377,6 +1389,10 @@ message Options {
   optional string bars_hidden_on_start = 85;
   optional bool hidden_bars_notification = 86;
   optional bool mode_hints_when_bars_hidden = 87;
+  optional string stacked_pane_list_orientation = 88;
+  optional bool show_setup_screen = 89;
+  optional bool redact_diagnostics = 90;
+  optional bool nested_session_host_check = 91;
 }
 
 enum OnForceClose {
@@ -1477,6 +1493,7 @@ message GoToNextAttentionAction {}
 message ToggleTrayIconAction {}
 message OpenSessionInTerminalAction {}
 message PasteFromClipboardByPaneIdAction { PaneId pane_id = 1; }
+message ToggleStackListOrientationByPaneIdAction { PaneId pane_id = 1; }
 message WaitForPaneExitAction { PaneId pane_id = 1; }
 message ToggleMirrorResizeAction {}
 message MarkPaneSeenAction { optional string session = 1; optional PaneId pane_id = 2; }
@@ -1565,6 +1582,13 @@ message PaneAttention {
   bool ignore_output = 9;
   bool watched = 10;
   bool from_watch = 11;
+  RememberedStatus remembered = 12;
+}
+
+message RememberedStatus {
+  AttentionStatus status = 1;
+  string text = 2;
+  uint64 since_ms = 3;
 }
 
 message AttentionCounts {

@@ -13,8 +13,6 @@ use nix::{
 use tokio::io::unix::AsyncFd;
 
 use libc::{self, ioctl, TIOCSWINSZ};
-use signal_hook;
-use signal_hook::consts::*;
 
 use std::{
     collections::BTreeMap,
@@ -25,13 +23,12 @@ use std::{
         io::{AsRawFd, RawFd},
         process::CommandExt,
     },
-    process::{Child, Command},
+    process::Command,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::Duration,
 };
 
 use zellij_utils::{errors::prelude::*, input::command::RunCommand};
@@ -81,26 +78,38 @@ impl RawFdAsyncReader {
     }
 }
 
+fn read_available(fd: RawFd, max: usize) -> Result<Vec<u8>, io::Error> {
+    let mut buf: Vec<u8> = Vec::with_capacity(max);
+    let ret = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.capacity()) };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe { buf.set_len(ret as usize) };
+    while ret > 0 && buf.len() < buf.capacity() {
+        let filled = buf.len();
+        let more = unsafe {
+            libc::read(
+                fd,
+                buf.as_mut_ptr().add(filled) as *mut libc::c_void,
+                buf.capacity() - filled,
+            )
+        };
+        if more <= 0 {
+            break;
+        }
+        unsafe { buf.set_len(filled + more as usize) };
+    }
+    buf.shrink_to_fit();
+    Ok(buf)
+}
+
 #[async_trait]
 impl AsyncReader for RawFdAsyncReader {
     async fn read_chunk(&mut self, max: usize) -> Result<Vec<u8>, io::Error> {
         let async_fd = self.get_async_fd()?;
         loop {
             let mut guard = async_fd.readable().await?;
-            match guard.try_io(|inner| {
-                let mut buf: Vec<u8> = Vec::with_capacity(max);
-                let fd = inner.get_ref().as_raw_fd();
-                let ret = unsafe {
-                    libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.capacity())
-                };
-                if ret < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    unsafe { buf.set_len(ret as usize) };
-                    buf.shrink_to_fit();
-                    Ok(buf)
-                }
-            }) {
+            match guard.try_io(|inner| read_available(inner.get_ref().as_raw_fd(), max)) {
                 Ok(result) => return result,
                 Err(_would_block) => continue,
             }
@@ -117,60 +126,6 @@ fn set_terminal_size_using_fd(fd: RawFd, winsize: &Winsize) {
     unsafe {
         ioctl(fd, TIOCSWINSZ.into(), winsize)
     };
-}
-
-/// Handle some signals for the child process. This will loop until the child
-/// process exits.
-fn handle_command_exit(mut child: Child) -> Result<Option<i32>> {
-    let id = child.id();
-    let err_context = || {
-        format!(
-            "failed to handle signals and command exit for child process pid {}",
-            id
-        )
-    };
-
-    // returns the exit status, if any
-    let mut should_exit = false;
-    let mut attempts = 3;
-    let mut signals =
-        signal_hook::iterator::Signals::new(&[SIGINT, SIGTERM]).with_context(err_context)?;
-    'handle_exit: loop {
-        // test whether the child process has exited
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // if the child process has exited, break outside of the loop
-                // and exit this function
-                // TODO: handle errors?
-                break 'handle_exit Ok(status.code());
-            },
-            Ok(None) => {
-                thread::sleep(Duration::from_millis(10));
-            },
-            Err(e) => panic!("error attempting to wait: {}", e),
-        }
-
-        if !should_exit {
-            for signal in signals.pending() {
-                if signal == SIGINT || signal == SIGTERM {
-                    should_exit = true;
-                }
-            }
-        } else if attempts > 0 {
-            // let's try nicely first...
-            attempts -= 1;
-            kill(
-                unistd::Pid::from_raw(child.id() as i32),
-                Some(Signal::SIGTERM),
-            )
-            .with_context(err_context)?;
-            continue;
-        } else {
-            // when I say whoa, I mean WHOA!
-            let _ = child.kill();
-            break 'handle_exit Ok(None);
-        }
-    }
 }
 
 fn handle_openpty(
@@ -234,12 +189,9 @@ fn handle_openpty(
 
     let child_id = child.id();
     thread::spawn(move || {
-        child.wait().with_context(|| err_context(&cmd)).fatal();
-        let exit_status = handle_command_exit(child)
-            .with_context(|| err_context(&cmd))
-            .fatal();
+        let exit_status = child.wait().with_context(|| err_context(&cmd)).fatal();
         let _ = unistd::close(pid_secondary);
-        quit_cb(PaneId::Terminal(terminal_id), exit_status, cmd);
+        quit_cb(PaneId::Terminal(terminal_id), exit_status.code(), cmd);
     });
 
     Ok((pid_primary, child_id as RawFd))

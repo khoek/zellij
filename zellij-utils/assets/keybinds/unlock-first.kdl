@@ -42,6 +42,7 @@ keybinds {
         bind "d" { NewPane "Down"; SwitchToMode "Locked"; }
         bind "r" { NewPane "Right"; SwitchToMode "Locked"; }
         bind "s" { NewPane "stacked"; SwitchToMode "Locked"; }
+        bind "Shift s" { ToggleStackListOrientation; SwitchToMode "Locked"; }
         bind "x" { CloseFocus; SwitchToMode "Locked"; }
         bind "f" { ToggleFocusFullscreen; SwitchToMode "Locked"; }
         bind "Shift f" { ToggleFocusNoUiFullscreen; SwitchToMode "Locked"; }
@@ -149,6 +150,7 @@ keybinds {
     session {
         bind "o" { SwitchToMode "Normal"; }
         bind "d" { Detach; }
+        bind "i" { ToggleSessionCard; SwitchToMode "Locked"; }
         bind "r" { SwitchToMode "RenameSession"; SessionNameInput 0; }
         bind "]" { FocusHostSession; SwitchToMode "Locked"; }
         bind "[" { FocusGuestSession; SwitchToMode "Locked"; }
@@ -200,9 +202,13 @@ keybinds {
             };
             SwitchToMode "Locked"
         }
-    }
-    shared_except "renametab" "renamepane" "renamesession" "entersearch" {
-        bind "F9" { ToggleSessionCard; }
+        bind "t" {
+            LaunchOrFocusPlugin "zellij:devtools" {
+                floating true
+                move_to_focused_tab true
+            };
+            SwitchToMode "Locked"
+        }
     }
     shared_except "locked" "renametab" "renamepane" "renamesession" {
         bind "{unlock}" { SwitchToMode "Locked"; }
@@ -226,6 +232,13 @@ keybinds {
         bind "{secondary} ]" { NextSwapLayout; }
         bind "{secondary} p" { TogglePaneInGroup; }
         bind "{secondary} Shift p" { ToggleGroupMarking; }
+        bind "Ctrl Shift i" {
+            LaunchOrFocusPlugin "zellij:devtools" {
+                floating true
+                move_to_focused_tab true
+            };
+            SwitchToMode "Locked"
+        }
     }
     shared_except "locked" "renametab" "renamepane" "renamesession" {
         bind "Enter" { SwitchToMode "Locked"; }

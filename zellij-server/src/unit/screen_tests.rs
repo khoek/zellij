@@ -22,7 +22,7 @@ use zellij_utils::input::layout::{
 };
 use zellij_utils::input::mouse::MouseEvent;
 use zellij_utils::input::options::{
-    HostNotificationProtocol, NestedSessionHandling, Options, PaneFrameStyle,
+    HostNotificationProtocol, NestedSessionHandling, Options, PaneFrameStyle, StackListOrientation,
     DEFAULT_WORD_SEPARATORS,
 };
 use zellij_utils::ipc::IpcReceiverWithContext;
@@ -65,8 +65,8 @@ fn take_snapshot_and_cursor_coordinates(
     ansi_instructions: &str,
     grid: &mut Grid,
 ) -> (Option<(usize, usize)>, String) {
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(grid, ansi_instructions.as_bytes());
+    let mut vte_parser = crate::vt_parser::Parser::new();
+    vte_parser.feed(grid, ansi_instructions.as_bytes());
     let coords = grid
         .cursor_coordinates()
         .and_then(|(x, y, visible)| if visible { Some((x, y)) } else { None });
@@ -384,6 +384,7 @@ fn create_new_screen_with_capture(
         support_kitty_graphics_protocol,
         stacked_resize,
         false,
+        StackListOrientation::default(),
         None,
         false,
         web_sharing,
@@ -1042,6 +1043,46 @@ fn open_new_tab() {
         screen.get_active_tab(1).unwrap().position,
         1,
         "Active tab switched to new tab"
+    );
+}
+
+#[test]
+fn first_client_gets_its_tab_when_later_cli_clients_leave_before_the_tab_is_laid_out() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_new_screen(size, true, true);
+
+    for cli_client_id in 2..=5 {
+        screen.remove_client(cli_client_id).expect("TEST");
+    }
+    new_tab(&mut screen, 1, 0);
+
+    assert!(
+        screen.get_active_tab(1).is_ok(),
+        "the client that started the session is attached to the first tab"
+    );
+    assert!(
+        screen.connected_clients.borrow().contains_key(&1),
+        "the client that started the session counts as connected"
+    );
+}
+
+#[test]
+fn first_client_is_not_attached_when_it_left_before_the_tab_is_laid_out() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_new_screen(size, true, true);
+
+    screen.remove_client(1).expect("TEST");
+    new_tab(&mut screen, 1, 0);
+
+    assert!(
+        screen.get_active_tab(1).is_err(),
+        "a client that already disconnected is not attached to the new tab"
     );
 }
 
@@ -2403,6 +2444,94 @@ fn mouse_focus_clears_bell_on_focused_pane() {
     assert!(
         !active_tab.tab_has_pending_bell,
         "Tab bell should be cleared after the last pane bell is cleared"
+    );
+}
+
+fn screen_with_an_unselectable_plugin_pane_in_the_first_of_two_tabs(
+    size: Size,
+    client_id: ClientId,
+) -> (
+    Screen,
+    Receiver<(PluginInstruction, ErrorContext)>,
+    Position,
+) {
+    let (mut screen, _tty_stdin_bytes, _server_receiver) =
+        create_new_screen_with_capture(size, true, true, true, true);
+    let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    let tab = screen.get_indexed_tab_mut(0).unwrap();
+    tab.new_pane(
+        PaneId::Plugin(7),
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(client_id),
+        None,
+    )
+    .unwrap();
+    tab.set_pane_selectable(PaneId::Plugin(7), false);
+    let plugin_pane = tab.get_pane_with_id(PaneId::Plugin(7)).unwrap();
+    let plugin_point = Position::new(
+        (plugin_pane.y() + plugin_pane.rows() / 2) as i32,
+        (plugin_pane.x() + plugin_pane.cols() / 2) as u16,
+    );
+    screen.go_to_tab(1, client_id).expect("TEST");
+    while plugin_receiver.try_recv().is_ok() {}
+    (screen, plugin_receiver, plugin_point)
+}
+
+fn left_clicks_sent_to_plugin(
+    plugin_receiver: &Receiver<(PluginInstruction, ErrorContext)>,
+    plugin_id: u32,
+) -> usize {
+    let mut left_clicks = 0;
+    while let Ok((instruction, _)) = plugin_receiver.try_recv() {
+        if let PluginInstruction::Update(updates) = instruction {
+            left_clicks += updates
+                .iter()
+                .filter(|(pid, _, event)| {
+                    *pid == Some(plugin_id)
+                        && matches!(
+                            event,
+                            Event::Mouse(zellij_utils::data::Mouse::LeftClick(..))
+                                | Event::MouseWithModifiers(
+                                    zellij_utils::data::Mouse::LeftClick(..),
+                                    _
+                                )
+                        )
+                })
+                .count();
+        }
+    }
+    left_clicks
+}
+
+#[test]
+fn a_plugin_that_switches_tabs_on_press_gets_the_next_click_after_returning() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 1;
+    let (mut screen, plugin_receiver, plugin_point) =
+        screen_with_an_unselectable_plugin_pane_in_the_first_of_two_tabs(size, client_id);
+
+    // A tab bar switching tabs on press: the release goes to the tab it switched to
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(plugin_point), client_id);
+    assert_eq!(left_clicks_sent_to_plugin(&plugin_receiver, 7), 1);
+    screen.go_to_tab(2, client_id).expect("TEST");
+    screen.handle_mouse_event(MouseEvent::new_left_release_event(plugin_point), client_id);
+
+    screen.go_to_tab(1, client_id).expect("TEST");
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(plugin_point), client_id);
+    assert_eq!(
+        left_clicks_sent_to_plugin(&plugin_receiver, 7),
+        1,
+        "the first press after coming back to the tab must reach the plugin"
     );
 }
 
@@ -3882,6 +4011,79 @@ pub fn send_cli_new_pane_action_with_command_and_cwd() {
 }
 
 #[test]
+pub fn send_cli_new_pane_action_with_cwd_and_no_command() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 10; // fake client id should not appear in the screen's state
+    let mut mock_screen = MockScreen::new(size);
+    let pty_receiver = mock_screen.pty_receiver.take().unwrap();
+    let session_metadata = mock_screen.clone_session_metadata();
+    let screen_thread = mock_screen.run(None, vec![]);
+    let received_pty_instructions = Arc::new(Mutex::new(vec![]));
+    let pty_thread = log_actions_in_thread!(
+        received_pty_instructions,
+        PtyInstruction::Exit,
+        pty_receiver
+    );
+    let cli_new_pane_action = CliAction::NewPane {
+        direction: None,
+        command: vec![],
+        plugin: None,
+        cwd: Some("/some/folder".into()),
+        floating: false,
+        in_place: false,
+        close_replaced_pane: false,
+        pane_id: None,
+        name: None,
+        close_on_exit: false,
+        start_suspended: false,
+        configuration: None,
+        skip_plugin_cache: false,
+        x: None,
+        y: None,
+        width: None,
+        height: None,
+        pinned: None,
+        stacked: false,
+        blocking: false,
+        block_until_exit_success: false,
+        block_until_exit_failure: false,
+        block_until_exit: false,
+        unblock_condition: None,
+        near_current_pane: false,
+        no_focus: false,
+        borderless: None,
+        tab_id: None,
+        border_style: None,
+        notify: Default::default(),
+    };
+    send_cli_action_to_server(&session_metadata, cli_new_pane_action, client_id);
+    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for actions to be
+    mock_screen.teardown(vec![pty_thread, screen_thread]);
+
+    let spawned =
+        received_pty_instructions.lock().unwrap().iter().find_map(
+            |instruction| match instruction {
+                PtyInstruction::SpawnTerminal(terminal_action, ..) => Some(terminal_action.clone()),
+                _ => None,
+            },
+        );
+    match spawned {
+        Some(Some(TerminalAction::RunCommand(command))) => {
+            assert!(
+                command.requests_default_shell(),
+                "the pane runs the default shell, not {:?}",
+                command.command
+            );
+            assert_eq!(command.cwd, Some(PathBuf::from("/some/folder")));
+        },
+        other => panic!("Expected a default shell request, got {:?}", other),
+    }
+}
+
+#[test]
 pub fn send_cli_new_pane_action_with_floating_pane_and_coordinates() {
     let size = Size {
         cols: 121,
@@ -4613,6 +4815,84 @@ pub fn send_cli_query_tab_names_action() {
         })
         .cloned();
     assert_snapshot!(format!("{:#?}", log_tab_names_instruction));
+}
+
+#[test]
+pub fn tab_names_are_listed_in_the_tab_bar_order() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_new_screen(size, true, true);
+    for (pid, index) in [(1, 0), (2, 1), (3, 2)] {
+        new_tab(&mut screen, pid, index);
+    }
+    assert!(screen.move_tab_to_position(2, 0));
+    assert_eq!(
+        screen.tab_names_in_position_order(),
+        vec!["Tab #3", "Tab #1", "Tab #2"]
+    );
+}
+
+#[test]
+pub fn start_or_reload_plugin_uses_the_tab_of_the_client_that_asked() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut mock_screen = MockScreen::new(size);
+    mock_screen.new_tab(TiledPaneLayout::default());
+    let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
+    let screen_thread = mock_screen.run(Some(TiledPaneLayout::default()), vec![]);
+    let received_plugin_instructions = Arc::new(Mutex::new(vec![]));
+    let plugin_thread = log_actions_in_thread!(
+        received_plugin_instructions,
+        PluginInstruction::Exit,
+        plugin_receiver
+    );
+    // the main client is in the second tab, this one goes to the first
+    let other_client_id = 2;
+    let _ = mock_screen.to_screen.send(ScreenInstruction::AddClient(
+        other_client_id,
+        false,
+        size,
+        Some(1),
+        None,
+        None,
+    ));
+    let run_plugin =
+        RunPluginOrAlias::from_url("file:/path/to/fake/plugin", &None, None, None).unwrap();
+    let client_not_in_the_session = 10;
+    for client_id in [
+        other_client_id,
+        mock_screen.main_client_id,
+        client_not_in_the_session,
+    ] {
+        let _ = mock_screen
+            .to_screen
+            .send(ScreenInstruction::StartOrReloadPluginPane(
+                run_plugin.clone(),
+                None,
+                client_id,
+                None,
+            ));
+    }
+    // the screen handles its instructions in order: once it has stopped, all it sent to the
+    // plugin thread is there
+    let _ = mock_screen.to_screen.send(ScreenInstruction::Exit);
+    let _ = screen_thread.join();
+    mock_screen.teardown(vec![plugin_thread]);
+    let reloaded_in_tabs: Vec<usize> = received_plugin_instructions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|instruction| match instruction {
+            PluginInstruction::Reload(_, _, _, tab_index, _, _) => Some(*tab_index),
+            _ => None,
+        })
+        .collect();
+    // a client that isn't in the session falls back to the first client's tab
+    assert_eq!(reloaded_in_tabs, vec![0, 1, 1]);
 }
 
 #[test]
@@ -5498,6 +5778,36 @@ pub fn send_cli_set_pane_border_style_action() {
 }
 
 #[test]
+fn cli_stack_orientation_toggle_reports_completion() {
+    let mut mock_screen = MockScreen::new(Size { cols: 80, rows: 10 });
+    let session_metadata = mock_screen.clone_session_metadata();
+    let screen_thread = mock_screen.run(Some(TiledPaneLayout::default()), vec![]);
+    let server_receiver = mock_screen.server_receiver.take().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        while let Ok(instruction) = server_receiver.recv() {
+            if matches!(instruction, (ServerInstruction::KillSession, _)) {
+                break;
+            }
+        }
+    });
+    let result = route_action(
+        Action::ToggleStackListOrientation,
+        999,
+        Some(999),
+        None,
+        session_metadata.senders.clone(),
+        None,
+        None,
+        InputMode::Normal,
+        None,
+        true,
+    );
+    mock_screen.teardown(vec![server_thread, screen_thread]);
+    let (_, completion) = result.unwrap();
+    assert!(completion.is_some());
+}
+
+#[test]
 pub fn set_pane_border_style_reports_an_unknown_pane() {
     let size = Size { cols: 80, rows: 10 };
     let client_id = 10;
@@ -6024,6 +6334,7 @@ fn create_new_screen_with_message_capture(
         true, // support_kitty_graphics_protocol
         stacked_resize,
         false,
+        StackListOrientation::default(),
         None,
         false,
         web_sharing,
@@ -7571,6 +7882,72 @@ pub fn send_cli_toggle_pane_pinned_with_pane_id() {
         true,
         "TogglePanePinned with pane_id CLI action completed without errors"
     );
+}
+
+fn render_requests(
+    background_jobs_receiver: &Receiver<(crate::background_jobs::BackgroundJob, ErrorContext)>,
+) -> usize {
+    background_jobs_receiver
+        .try_iter()
+        .filter(|(job, _)| {
+            matches!(
+                job,
+                crate::background_jobs::BackgroundJob::RenderToClients
+                    | crate::background_jobs::BackgroundJob::RenderToClientsNow
+            )
+        })
+        .count()
+}
+
+fn screen_with_one_pane_and_captured_background_jobs() -> (
+    Screen,
+    Receiver<(crate::background_jobs::BackgroundJob, ErrorContext)>,
+) {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_new_screen(size, true, true);
+    new_tab(&mut screen, 1, 0);
+    let background_jobs_receiver = capture_background_jobs(&mut screen);
+    (screen, background_jobs_receiver)
+}
+
+#[test]
+pub fn toggle_pane_pinned_requests_render() {
+    let (mut screen, background_jobs_receiver) =
+        screen_with_one_pane_and_captured_background_jobs();
+    screen.toggle_pane_pinned(1).unwrap();
+    assert_eq!(render_requests(&background_jobs_receiver), 1);
+}
+
+#[test]
+pub fn set_floating_pane_pinned_requests_render() {
+    let (mut screen, background_jobs_receiver) =
+        screen_with_one_pane_and_captured_background_jobs();
+    screen
+        .set_floating_pane_pinned(PaneId::Terminal(1), true)
+        .unwrap();
+    assert_eq!(render_requests(&background_jobs_receiver), 1);
+}
+
+#[test]
+pub fn toggle_pane_pinned_by_pane_id_requests_render() {
+    let (mut screen, background_jobs_receiver) =
+        screen_with_one_pane_and_captured_background_jobs();
+    assert!(screen
+        .toggle_pane_pinned_by_pane_id(PaneId::Terminal(1))
+        .unwrap());
+    assert_eq!(render_requests(&background_jobs_receiver), 1);
+}
+
+#[test]
+pub fn toggle_pane_pinned_by_pane_id_reports_missing_pane() {
+    let (mut screen, _background_jobs_receiver) =
+        screen_with_one_pane_and_captured_background_jobs();
+    assert!(!screen
+        .toggle_pane_pinned_by_pane_id(PaneId::Terminal(99))
+        .unwrap());
 }
 
 // TAB-TARGETING MockScreen tests
@@ -9270,6 +9647,7 @@ fn create_new_screen_with_forward_capture(size: Size) -> (Screen, ForwardCapture
         true, // support_kitty_graphics_protocol
         stacked_resize,
         false,
+        StackListOrientation::default(),
         None,
         false,
         web_sharing,
@@ -9320,6 +9698,7 @@ fn palette_query(index: u8) -> HostQuery {
     HostQuery::PaletteRegister {
         index,
         terminator: OscTerminator::St,
+        pane_color: None,
     }
 }
 
@@ -9997,6 +10376,107 @@ fn empty_reply_falls_back_to_cached_palette_register() {
     );
 }
 
+fn pane_palette_query(index: u8, terminator: OscTerminator, rgb: (u8, u8, u8)) -> HostQuery {
+    HostQuery::PaletteRegister {
+        index,
+        terminator,
+        pane_color: Some(rgb),
+    }
+}
+
+#[test]
+fn pane_color_wins_over_a_conflicting_host_reply() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+    let pane = PaneId::Terminal(1);
+    screen.update_terminal_color_registers(vec![(1, "rgb:0000/ffff/0000".to_string())]);
+    let token = screen.forward_host_query(
+        pane,
+        pane_palette_query(1, OscTerminator::Bel, (0xff, 0x00, 0x00)),
+    );
+    let forwards = capture.drain_forward_queries();
+    assert_eq!(
+        forwards[0].1, b"\x1b]4;1;?\x07",
+        "the host gets a plain query"
+    );
+
+    screen
+        .handle_forwarded_reply_from_host(token, b"\x1b]4;1;rgb:0000/ffff/0000\x07".to_vec())
+        .expect("ok");
+
+    let writes = capture.drain_pty_writes();
+    assert_eq!(
+        writes,
+        vec![(b"\x1b]4;1;rgb:ffff/0000/0000\x07".to_vec(), 1)]
+    );
+    assert_eq!(
+        screen
+            .terminal_emulator_color_codes
+            .borrow()
+            .get(&1)
+            .map(String::as_str),
+        Some("rgb:0000/ffff/0000"),
+        "the host palette cache keeps the host's color"
+    );
+}
+
+#[test]
+fn pane_color_wins_over_an_empty_timeout_reply() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+    let pane = PaneId::Terminal(1);
+    screen.update_terminal_color_registers(vec![(1, "rgb:0000/ffff/0000".to_string())]);
+    let token = screen.forward_host_query(
+        pane,
+        pane_palette_query(1, OscTerminator::St, (0xff, 0x00, 0x00)),
+    );
+    let _ = capture.drain_forward_queries();
+
+    screen
+        .handle_forwarded_reply_from_host(token, Vec::new())
+        .expect("ok");
+
+    let writes = capture.drain_pty_writes();
+    assert_eq!(
+        writes,
+        vec![(b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\".to_vec(), 1)]
+    );
+}
+
+#[test]
+fn mixed_pane_and_host_palette_replies_keep_the_order_asked() {
+    // (query, what the host answers, what the pane gets)
+    let pane_set = (
+        pane_palette_query(1, OscTerminator::St, (0xff, 0x00, 0x00)),
+        b"\x1b]4;1;rgb:0000/0000/ffff\x1b\\".to_vec(),
+        b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\".to_vec(),
+    );
+    let host_set = (
+        palette_query(2),
+        b"\x1b]4;2;rgb:0000/ffff/0000\x1b\\".to_vec(),
+        b"\x1b]4;2;rgb:0000/ffff/0000\x1b\\".to_vec(),
+    );
+    for order in [
+        [pane_set.clone(), host_set.clone()],
+        [host_set.clone(), pane_set.clone()],
+    ] {
+        let size = Size { cols: 80, rows: 20 };
+        let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+        let pane = PaneId::Terminal(1);
+        let tokens: Vec<u32> = order
+            .iter()
+            .map(|(query, ..)| screen.forward_host_query(pane, query.clone()))
+            .collect();
+        for (token, (_, host_answer, _)) in tokens.into_iter().zip(&order) {
+            screen
+                .handle_forwarded_reply_from_host(token, host_answer.clone())
+                .expect("ok");
+        }
+        let expected: Vec<_> = order.iter().map(|(.., write)| (write.clone(), 1)).collect();
+        assert_eq!(capture.drain_pty_writes(), expected);
+    }
+}
+
 #[test]
 fn empty_reply_with_no_cache_writes_empty() {
     // No background override, no palette, no pixel dims: synthesis
@@ -10263,6 +10743,7 @@ fn create_new_screen_with_theme_capture(size: Size) -> (Screen, ThemeCapture) {
         true,
         true,
         false,
+        StackListOrientation::default(),
         None,
         false,
         web_sharing,
@@ -11088,6 +11569,7 @@ fn create_non_mirrored_screen(size: Size) -> Screen {
         true,  // support_kitty_graphics_protocol
         true,  // stacked_resize
         false,
+        StackListOrientation::default(),
         None,
         false,
         WebSharing::Off,
@@ -15812,7 +16294,104 @@ pub fn moving_a_plugin_to_the_tab_of_a_client_without_a_tab_keeps_the_plugin() {
 }
 
 #[test]
-pub fn breaking_panes_to_a_tab_that_cannot_be_found_returns_them() {
+pub fn breaking_panes_to_a_tab_index_uses_the_tab_position_not_the_tab_id() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_new_screen(size, true, true);
+    // Tab ids 0, 1, 2 at positions 0, 1, 2.
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    new_tab(&mut screen, 3, 2);
+    // Moving tab 0 to the end decouples ids from positions: tab 1 is at position 0,
+    // tab 2 at position 1 and tab 0 at position 2. Resolving the destination by id
+    // would pick the source tab instead of the tab at the requested position.
+    assert!(screen.move_tab_to_position(0, 2));
+    let pane_to_move = PaneId::Terminal(4);
+    screen
+        .tabs
+        .get_mut(&1)
+        .unwrap()
+        .new_pane(
+            pane_to_move,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::default(),
+            None,
+            None,
+        )
+        .unwrap();
+    screen
+        .break_multiple_panes_to_tab_with_index(vec![pane_to_move], 1, false, 1)
+        .unwrap();
+    assert!(
+        screen
+            .tabs
+            .get(&2)
+            .unwrap()
+            .get_all_pane_ids()
+            .contains(&pane_to_move),
+        "the pane moved to the tab at position 1 (tab id 2)"
+    );
+    assert!(
+        !screen
+            .tabs
+            .get(&1)
+            .unwrap()
+            .get_all_pane_ids()
+            .contains(&pane_to_move),
+        "the pane did not stay in the tab whose id equals the position"
+    );
+}
+
+#[test]
+pub fn breaking_panes_to_a_tab_id_still_uses_the_tab_id() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_new_screen(size, true, true);
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    new_tab(&mut screen, 3, 2);
+    // After the move tab 0 is at position 2, so resolving the destination by
+    // position instead of by id would pick tab 2.
+    assert!(screen.move_tab_to_position(0, 2));
+    let pane_to_move = PaneId::Terminal(4);
+    screen
+        .tabs
+        .get_mut(&1)
+        .unwrap()
+        .new_pane(
+            pane_to_move,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::default(),
+            None,
+            None,
+        )
+        .unwrap();
+    screen
+        .break_multiple_panes_to_tab_with_id(vec![pane_to_move], 0, false, 1)
+        .unwrap();
+    assert!(
+        screen
+            .tabs
+            .get(&0)
+            .unwrap()
+            .get_all_pane_ids()
+            .contains(&pane_to_move),
+        "the pane moved to the tab with id 0"
+    );
+}
+
+#[test]
+pub fn breaking_panes_to_a_tab_position_that_does_not_exist_leaves_them_in_place() {
     let size = Size {
         cols: 121,
         rows: 20,
@@ -15837,13 +16416,58 @@ pub fn breaking_panes_to_a_tab_that_cannot_be_found_returns_them() {
         )
         .unwrap();
     screen.close_tab_by_id(0).unwrap();
-    assert!(screen.get_indexed_tab_mut(0).is_none());
-    screen
-        .break_multiple_panes_to_tab_with_index(vec![PaneId::Terminal(4)], 0, false, 1)
+    let target_tab_id = screen
+        .break_multiple_panes_to_tab_with_index(vec![PaneId::Terminal(4)], 2, false, 1)
         .unwrap();
+    assert_eq!(target_tab_id, None, "no tab is at position 2");
     assert!(
-        screen.has_pane_with_pid(&PaneId::Terminal(4)),
-        "the pane is returned instead of being lost"
+        screen
+            .tabs
+            .get(&2)
+            .unwrap()
+            .get_all_pane_ids()
+            .contains(&PaneId::Terminal(4)),
+        "the pane stays in its original tab"
+    );
+}
+
+#[test]
+pub fn breaking_panes_to_a_tab_id_that_does_not_exist_leaves_them_in_place() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut screen = create_new_screen(size, true, true);
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    screen
+        .tabs
+        .get_mut(&1)
+        .unwrap()
+        .new_pane(
+            PaneId::Terminal(4),
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::default(),
+            None,
+            None,
+        )
+        .unwrap();
+    screen.close_tab_by_id(0).unwrap();
+    let target_tab_id = screen
+        .break_multiple_panes_to_tab_with_id(vec![PaneId::Terminal(4)], 0, false, 1)
+        .unwrap();
+    assert_eq!(target_tab_id, None, "tab id 0 was closed");
+    assert!(
+        screen
+            .tabs
+            .get(&1)
+            .unwrap()
+            .get_all_pane_ids()
+            .contains(&PaneId::Terminal(4)),
+        "the pane stays in its original tab"
     );
 }
 
@@ -17460,6 +18084,58 @@ fn a_plugin_prompt_for_a_user_who_is_not_attached_fails() {
 }
 
 #[test]
+fn stack_orientation_toggles_survive_session_serialization() {
+    let mut screen = create_new_screen(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        true,
+        true,
+    );
+    *screen.stacked_pane_list.borrow_mut() = true;
+    new_tab(&mut screen, 1, 0);
+    screen
+        .get_active_tab_mut(1)
+        .unwrap()
+        .new_pane(
+            PaneId::Terminal(2),
+            None,
+            None,
+            false,
+            false,
+            NewPanePlacement::Stacked {
+                pane_id_to_stack_under: Some(zellij_utils::data::PaneId::Terminal(1)),
+                borderless: None,
+                border_style: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    screen
+        .get_active_tab_mut(1)
+        .unwrap()
+        .sync_stacked_pane_list_mode();
+    for direction in ["horizontal", "vertical"] {
+        assert!(screen
+            .get_active_tab_mut(1)
+            .unwrap()
+            .toggle_stack_list_orientation(1));
+        let metadata = screen.get_layout_metadata(None, None);
+        assert!(metadata.is_dirty());
+        let (kdl, _) =
+            zellij_utils::session_serialization::serialize_session_layout(metadata.into()).unwrap();
+        assert!(
+            kdl.contains(&format!("stack_orientation=\"{}\"", direction)),
+            "{}",
+            kdl
+        );
+        Layout::from_kdl(&kdl, None, None, None).unwrap();
+    }
+}
+
+#[test]
 fn a_session_with_a_collapsed_pane_serializes_as_if_the_pane_were_expanded() {
     let size = Size {
         cols: 121,
@@ -17570,6 +18246,7 @@ struct DeliveredFrame {
     geometry: Option<zellij_utils::structured_render::GeometryRecord>,
     scroll: zellij_utils::structured_render::ScrollRecord,
     graphics: Vec<zellij_utils::structured_render::GraphicsRecord>,
+    sideband: Vec<u8>,
 }
 
 fn drain_frames(server_receiver: &ServerReceiver) -> HashMap<ClientId, DeliveredFrame> {
@@ -17612,6 +18289,7 @@ fn decode_delivered(payload: &crate::output::RenderPayload) -> DeliveredFrame {
         geometry: view.geometry(),
         scroll: view.scroll(),
         graphics: view.graphics(),
+        sideband: view.sideband().to_vec(),
     }
 }
 
@@ -17685,8 +18363,8 @@ fn a_client_that_stops_acknowledging_is_repainted_in_full_after_the_deadline() {
         "a client that has not acknowledged must not be sent a second frame"
     );
     assert!(
-        structured_client_with(&screen, client_id, |state| state.overlay.is_dirty()),
-        "the undelivered update must be waiting in the overlay"
+        screen.render_waits_for_ack,
+        "the undelivered update must wait for the acknowledgement"
     );
 
     expire_in_flight_frame(&screen, client_id);
@@ -17701,8 +18379,13 @@ fn a_client_that_stops_acknowledging_is_repainted_in_full_after_the_deadline() {
             "the abandoned frame must no longer be in flight"
         );
         assert!(
-            !state.overlay.is_dirty(),
-            "the pending overlay must be discarded"
+            !state.overlay.holds_screen_changes(),
+            "the pending screen changes must be discarded"
+        );
+        assert_eq!(
+            state.overlay.sideband(),
+            CLIPBOARD_SEQUENCE.repeat(2).as_bytes(),
+            "the copies queued with the abandoned frame must be kept"
         );
         assert!(
             state.force_full_repaint,
@@ -17732,10 +18415,20 @@ fn a_client_that_stops_acknowledging_is_repainted_in_full_after_the_deadline() {
     screen
         .handle_render_frame_ack(client_id, recovery.seq)
         .expect("TEST");
+    let kept = delivered_frame(&server_receiver, client_id)
+        .expect("the copies kept from the abandoned frame must follow the recovery frame");
+    assert_eq!(
+        kept.sideband,
+        CLIPBOARD_SEQUENCE.repeat(2).into_bytes(),
+        "every copy queued with the abandoned frame must reach the client"
+    );
+    screen
+        .handle_render_frame_ack(client_id, kept.seq)
+        .expect("TEST");
     assert_eq!(
         structured_client_with(&screen, client_id, |state| state.in_flight),
         None,
-        "the recovery frame must be acknowledged like any other"
+        "the frames that follow a recovery must be acknowledged like any other"
     );
 }
 
@@ -17806,8 +18499,8 @@ fn a_resize_discards_the_pending_overlay_and_forces_a_full_repaint() {
     delivered_frame(&server_receiver, client_id).expect("the first frame must reach the client");
     render_with_pending_output(&mut screen, client_id);
     assert!(
-        structured_client_with(&screen, client_id, |state| state.overlay.is_dirty()),
-        "the undelivered update must be waiting in the overlay"
+        screen.render_waits_for_ack,
+        "the undelivered update must wait for the acknowledgement"
     );
 
     let resized = Size {
@@ -17828,6 +18521,10 @@ fn a_resize_discards_the_pending_overlay_and_forces_a_full_repaint() {
         (after_resize.cols, after_resize.rows),
         (resized.cols as u16, resized.rows as u16),
         "the frame that follows a resize must carry the new viewport"
+    );
+    assert!(
+        String::from_utf8_lossy(&after_resize.sideband).contains(CLIPBOARD_SEQUENCE),
+        "a copy queued while the client was being resized must still reach it"
     );
     structured_client_with(&screen, client_id, |state| {
         assert_eq!(
@@ -18110,8 +18807,8 @@ fn a_pane_resize_releases_the_in_flight_frame() {
         "a client that has not acknowledged must not be sent a second frame"
     );
     assert!(
-        structured_client_with(&screen, client_id, |state| state.overlay.is_dirty()),
-        "the undelivered update must be waiting in the overlay"
+        screen.render_waits_for_ack,
+        "the undelivered update must wait for the acknowledgement"
     );
 
     screen.resize_pane_with_id(pane_resize_strategy(), PaneId::Terminal(1));
@@ -19545,6 +20242,54 @@ fn the_startup_session_card_is_unfocused_and_says_so() {
     );
 }
 
+#[test]
+fn with_attention_off_the_session_card_does_not_open_and_plugins_get_no_attention() {
+    use zellij_utils::attention::{
+        AttentionItem, AttentionStatus, GlobalAttention, PaneAttention, SessionAttention,
+    };
+    let client_id = 1;
+    let (mut screen, plugin_receiver) = screen_capturing_plugin_instructions();
+    screen.reconfigure_attention(zellij_utils::input::attention::AttentionConfig {
+        enabled: Some(false),
+        ..Default::default()
+    });
+    let mut busy = SessionAttention::default();
+    let item = AttentionItem {
+        pane_id: zellij_utils::data::PaneId::Terminal(1),
+        tab_id: 0,
+        tab_name: "tab".to_owned(),
+        pane_title: "pane".to_owned(),
+        attention: PaneAttention {
+            status: AttentionStatus::NeedsYou,
+            ..Default::default()
+        },
+    };
+    busy.counts.add(&item.attention);
+    busy.items.push(item);
+    screen.set_global_attention(GlobalAttention::build(
+        "here",
+        vec![
+            ("here".to_owned(), Default::default()),
+            ("other".to_owned(), busy),
+        ],
+    ));
+    let told: Vec<GlobalAttention> = plugin_receiver
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::GlobalAttentionUpdate(global) => Some(global),
+            _ => None,
+        })
+        .collect();
+    let global = told.last().expect("plugins are told");
+    assert!(global.attention_disabled);
+    assert!(global.items.is_empty());
+    assert_eq!(global.counts, Default::default());
+    assert_eq!(global.running(), 2);
+    screen.open_session_card(client_id);
+    assert!(loaded_popups(&plugin_receiver).is_empty());
+    assert_eq!(screen.pending_session_card, None);
+}
+
 fn loaded_popups(
     plugin_receiver: &Receiver<(PluginInstruction, ErrorContext)>,
 ) -> Vec<(crate::tab::PopupBehavior, Option<String>)> {
@@ -20079,4 +20824,957 @@ mod session_rename {
         assert_ne!(shown_name(&h.screen, 1).as_deref(), Some("stray"));
         assert!(h.screen.session_rename_drafts.is_empty());
     }
+}
+
+struct ClientCells {
+    cols: usize,
+    rows: usize,
+    cells: Vec<zellij_utils::structured_render::WireCell>,
+    clusters: std::collections::HashMap<usize, String>,
+    links: std::collections::HashMap<u8, String>,
+}
+
+impl ClientCells {
+    fn new() -> Self {
+        ClientCells {
+            cols: 0,
+            rows: 0,
+            cells: vec![],
+            clusters: Default::default(),
+            links: Default::default(),
+        }
+    }
+
+    fn apply(&mut self, frame: &[u8]) -> (usize, usize) {
+        use zellij_utils::structured_render::WireCell;
+        let view = zellij_utils::structured_render::decode(frame).expect("TEST");
+        let header = view.header();
+        let (cols, rows) = (header.cols as usize, header.rows as usize);
+        if cols != self.cols || rows != self.rows || header.full_repaint() || header.clear() {
+            self.cols = cols;
+            self.rows = rows;
+            self.cells = vec![WireCell::BLANK; cols * rows];
+            self.clusters.clear();
+        }
+        let shifts = view.shifts();
+        for shift in &shifts.entries {
+            shift.apply(&mut self.cells, cols, rows);
+            self.clusters = std::mem::take(&mut self.clusters)
+                .into_iter()
+                .filter_map(|(at, text)| match shift.moved_position(at, cols) {
+                    None => Some((at, text)),
+                    Some(moved) => moved.map(|at| (at, text)),
+                })
+                .collect();
+        }
+        for entry in view.links().entries {
+            self.links.insert(entry.id, entry.uri);
+        }
+        let clusters = view.clusters();
+        let mut written = 0;
+        for (record, cells) in view.rows() {
+            written += 1;
+            for (offset, cell) in cells.iter().enumerate() {
+                let at = record.y as usize * cols + record.x0 as usize + offset;
+                match cell.cluster_id() {
+                    Some(id) => {
+                        self.clusters
+                            .insert(at, clusters.get(id).unwrap_or(" ").to_owned());
+                    },
+                    None => {
+                        self.clusters.remove(&at);
+                    },
+                }
+            }
+        }
+        view.apply(&mut self.cells, cols, rows);
+        (shifts.entries.len(), written)
+    }
+
+    fn screen(&self) -> Vec<String> {
+        (0..self.rows)
+            .map(|row| {
+                (0..self.cols)
+                    .map(|col| {
+                        let at = row * self.cols + col;
+                        let cell = self.cells[at];
+                        let text = match self.clusters.get(&at) {
+                            Some(text) => text.clone(),
+                            None => cell.character().to_string(),
+                        };
+                        let link = self.links.get(&cell.link).cloned().unwrap_or_default();
+                        format!(
+                            "{}|{:x}|{:x}|{:x}|{}|{}",
+                            text, cell.fg, cell.bg, cell.attrs, cell.width, link
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+}
+
+fn frames_for(server_receiver: &ServerReceiver, client_id: ClientId) -> Vec<Vec<u8>> {
+    let mut frames = vec![];
+    while let Ok((instruction, _)) = server_receiver.try_recv() {
+        if let ServerInstruction::Render(Some(payloads)) = instruction {
+            if let Some(frame) = payloads.get(&client_id).and_then(|p| p.frame()) {
+                frames.push(frame.to_vec());
+            }
+        }
+    }
+    frames
+}
+
+#[test]
+fn a_client_following_row_shifts_ends_up_with_the_same_screen_as_a_full_repaint() {
+    let size = Size { cols: 40, rows: 12 };
+    let client_id = 1;
+    let mut stream = String::new();
+    for i in 0..60 {
+        match i % 6 {
+            0 => stream.push_str(&format!("plain line {}\r\n", i)),
+            1 => stream.push_str(&format!(
+                "\u{1b}[31mred\u{1b}[0m and \u{1b}[1;44mbold {}\u{1b}[m\r\n",
+                i
+            )),
+            2 => stream.push_str(&format!("{} {}\r\n", "long ".repeat(12), i)),
+            3 => stream.push_str("漢字한국어カナ mixed 👍🏽 e\u{301}\r\n"),
+            4 => stream.push_str(&format!("see https://example.com/{} now\r\n", i)),
+            _ => stream.push_str("\u{1b}[42m\u{1b}[K\u{1b}[0mpartial"),
+        }
+    }
+    let bytes = stream.into_bytes();
+
+    let (mut shifting, _tty, shifting_receiver) = structured_screen_with_client(size, client_id);
+    shifting.set_row_shift_support(client_id, true);
+    let mut client = ClientCells::new();
+    shifting.render_to_clients().expect("TEST");
+    let mut shifted_frames = 0;
+    let mut smallest_frame = usize::MAX;
+    let mut pieces = bytes.chunks(97);
+    loop {
+        let piece = pieces.next();
+        if let Some(piece) = piece {
+            shifting.apply_pty_bytes(1, piece.to_vec()).expect("TEST");
+            shifting.render_to_clients().expect("TEST");
+        }
+        let frames = frames_for(&shifting_receiver, client_id);
+        if piece.is_none() && frames.is_empty() {
+            break;
+        }
+        for frame in frames {
+            let (shifts, rows) = client.apply(&frame);
+            if shifts > 0 {
+                shifted_frames += 1;
+                smallest_frame = smallest_frame.min(rows);
+            }
+            let seq = zellij_utils::structured_render::decode(&frame)
+                .expect("TEST")
+                .header()
+                .seq;
+            shifting
+                .handle_render_frame_ack(client_id, seq)
+                .expect("TEST");
+        }
+    }
+
+    let (mut reference, _tty, reference_receiver) = structured_screen_with_client(size, client_id);
+    reference.apply_pty_bytes(1, bytes.clone()).expect("TEST");
+    reference.render_to_clients().expect("TEST");
+    let mut expected = ClientCells::new();
+    for frame in frames_for(&reference_receiver, client_id) {
+        expected.apply(&frame);
+    }
+
+    assert!(shifted_frames > 0, "the client was never sent a row shift");
+    assert!(
+        smallest_frame < size.rows,
+        "a shifted frame must not resend every row"
+    );
+    assert_eq!(client.screen(), expected.screen());
+}
+
+fn session_events_for(
+    messages: &Arc<Mutex<HashMap<ClientId, Vec<ServerToClientMsg>>>>,
+    client_id: ClientId,
+) -> Vec<serde_json::Value> {
+    messages
+        .lock()
+        .unwrap()
+        .get(&client_id)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| match m {
+            ServerToClientMsg::SessionEvent { json } => {
+                Some(serde_json::from_str(json).expect("session event is valid json"))
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn event_names(events: &[serde_json::Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| e["event"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn events_filter(initial_state: bool) -> zellij_utils::session_events::CliEventFilter {
+    zellij_utils::session_events::CliEventFilter {
+        initial_state,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn events_subscriber_receives_initial_state() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+
+    screen.subscribe_to_events(100, events_filter(true));
+
+    let events = session_events_for(&messages, 100);
+    assert_eq!(event_names(&events), vec!["initial_state"]);
+    let panes = events[0]["panes"].as_array().unwrap();
+    assert!(panes.iter().any(|p| p["pane_id"] == "terminal_1"));
+    assert_eq!(events[0]["tabs"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn events_subscriber_without_initial_state_gets_nothing_until_a_change() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+
+    screen.subscribe_to_events(100, events_filter(false));
+    screen.log_and_report_session_state().unwrap();
+    screen.log_and_report_session_state().unwrap();
+
+    assert!(session_events_for(&messages, 100).is_empty());
+}
+
+#[test]
+fn events_new_tab_emits_tab_created_and_pane_opened() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    screen.subscribe_to_events(100, events_filter(false));
+
+    new_tab(&mut screen, 2, 1);
+    screen.log_and_report_session_state().unwrap();
+
+    let events = session_events_for(&messages, 100);
+    let names = event_names(&events);
+    assert!(names.contains(&"tab_created".to_owned()), "{:?}", names);
+    let opened: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["event"] == "pane_opened")
+        .collect();
+    assert_eq!(opened.len(), 1, "{:?}", names);
+    assert_eq!(opened[0]["pane"]["pane_id"], "terminal_2");
+    assert!(
+        names.iter().position(|n| n == "tab_created")
+            < names.iter().position(|n| n == "pane_opened")
+    );
+}
+
+#[test]
+fn events_closing_tab_emits_pane_closed_then_tab_closed() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    screen.subscribe_to_events(100, events_filter(false));
+
+    let _ = screen.close_tab(1);
+    screen.log_and_report_session_state().unwrap();
+
+    let events = session_events_for(&messages, 100);
+    let names = event_names(&events);
+    let pane_closed = names.iter().position(|n| n == "pane_closed");
+    let tab_closed = names.iter().position(|n| n == "tab_closed");
+    assert!(pane_closed.is_some(), "{:?}", names);
+    assert!(tab_closed.is_some(), "{:?}", names);
+    assert!(pane_closed < tab_closed);
+    let closed_tab_id = events[tab_closed.unwrap()]["tab_id"].clone();
+    assert_eq!(events[pane_closed.unwrap()]["tab_id"], closed_tab_id);
+}
+
+#[test]
+fn events_type_filter_is_applied() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    screen.subscribe_to_events(
+        100,
+        zellij_utils::session_events::CliEventFilter {
+            event_types: vec![zellij_utils::session_events::CliEventType::TabCreated],
+            initial_state: true,
+            ..Default::default()
+        },
+    );
+
+    new_tab(&mut screen, 2, 1);
+    screen.log_and_report_session_state().unwrap();
+
+    let names = event_names(&session_events_for(&messages, 100));
+    assert_eq!(names, vec!["initial_state", "tab_created"]);
+}
+
+#[test]
+fn events_pane_filter_scopes_events_and_initial_state() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    screen.subscribe_to_events(
+        100,
+        zellij_utils::session_events::CliEventFilter {
+            pane_ids: vec![zellij_utils::data::PaneId::Terminal(1)],
+            initial_state: true,
+            ..Default::default()
+        },
+    );
+
+    new_tab(&mut screen, 2, 1);
+    screen.log_and_report_session_state().unwrap();
+
+    let events = session_events_for(&messages, 100);
+    assert_eq!(events[0]["event"], "initial_state");
+    let panes = events[0]["panes"].as_array().unwrap();
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0]["pane_id"], "terminal_1");
+    assert!(events
+        .iter()
+        .all(|e| e["event"] != "pane_opened" && e["event"] != "tab_created"));
+}
+
+#[test]
+fn events_session_rename_is_reported() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    screen.subscribe_to_events(100, events_filter(false));
+
+    let previous_name = screen.session_name.clone();
+    screen.session_name = "renamed-session".to_owned();
+    screen.log_and_report_session_state().unwrap();
+
+    let events = session_events_for(&messages, 100);
+    assert_eq!(event_names(&events), vec!["session_renamed"]);
+    assert_eq!(events[0]["name"], "renamed-session");
+    assert_eq!(events[0]["previous_name"], previous_name.as_str());
+}
+
+#[test]
+fn events_cwd_change_carries_tab_id() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    screen.subscribe_to_events(100, events_filter(false));
+
+    screen.notify_event_subscribers(zellij_utils::session_events::CliEvent::PaneCwdChanged {
+        pane_id: zellij_utils::data::PaneId::Terminal(1),
+        tab_id: None,
+        cwd: "/tmp".to_owned(),
+    });
+
+    let events = session_events_for(&messages, 100);
+    assert_eq!(event_names(&events), vec!["pane_cwd_changed"]);
+    assert_eq!(events[0]["pane_id"], "terminal_1");
+    assert_eq!(events[0]["cwd"], "/tmp");
+    assert!(events[0]["tab_id"].is_u64());
+}
+
+#[test]
+fn events_subscriber_removed_on_remove_client() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+
+    screen.subscribe_to_events(100, events_filter(false));
+    assert!(screen.event_subscribers.contains(&100));
+
+    let _ = screen.remove_client(100);
+    assert!(!screen.event_subscribers.contains(&100));
+    assert!(screen.event_subscribers.is_empty());
+}
+
+#[test]
+fn events_session_ending_notifies_and_exits_subscribers() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    screen.subscribe_to_events(100, events_filter(false));
+
+    screen.end_event_subscriptions();
+
+    assert_eq!(
+        event_names(&session_events_for(&messages, 100)),
+        vec!["session_ending"]
+    );
+    let msgs = messages.lock().unwrap();
+    assert!(matches!(
+        msgs.get(&100).unwrap().last(),
+        Some(ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal
+        })
+    ));
+    drop(msgs);
+    assert!(screen.event_subscribers.is_empty());
+}
+
+#[test]
+fn events_mode_change_is_reported_without_a_full_snapshot() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    if !screen.connected_clients.borrow().contains_key(&1) {
+        screen.add_client(1, false).unwrap();
+    }
+    screen.subscribe_to_events(100, events_filter(false));
+
+    screen.change_mode(InputMode::Locked, None, 1).unwrap();
+    screen.change_mode(InputMode::Locked, None, 1).unwrap();
+
+    let events = session_events_for(&messages, 100);
+    assert_eq!(event_names(&events), vec!["mode_changed"]);
+    assert_eq!(events[0]["client_id"], 1);
+    assert_eq!(events[0]["mode"], "locked");
+    assert_eq!(events[0]["previous_mode"], "normal");
+
+    screen.log_and_report_session_state().unwrap();
+    assert_eq!(session_events_for(&messages, 100).len(), 1);
+}
+
+const REPORT_MARKER: &str = "report-marker";
+
+fn terminal_title_in_report(job: &BackgroundJob, terminal_id: u32) -> Option<String> {
+    match job {
+        BackgroundJob::ReportSessionInfo(_, session_info) => session_info
+            .panes
+            .panes
+            .values()
+            .flatten()
+            .find(|pane| !pane.is_plugin && pane.id == terminal_id)
+            .map(|pane| pane.title.clone()),
+        _ => None,
+    }
+}
+
+struct EventListenerRun {
+    events: Vec<serde_json::Value>,
+    reports_during_instructions: usize,
+}
+
+fn run_with_event_listener(
+    pane_count: usize,
+    instructions: Vec<ScreenInstruction>,
+) -> EventListenerRun {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let mut mock_screen = MockScreen::new(size);
+    mock_screen.drop_all_pty_messages();
+    let mut initial_layout = TiledPaneLayout::default();
+    initial_layout.children_split_direction = SplitDirection::Vertical;
+    initial_layout.children = (0..pane_count)
+        .map(|_| TiledPaneLayout::default())
+        .collect();
+    let received_background_jobs = mock_screen.received_background_jobs.clone();
+    let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
+    let server_receiver = mock_screen.server_receiver.take().unwrap();
+    let received_server_instructions = Arc::new(Mutex::new(vec![]));
+    let server_thread = log_actions_in_thread!(
+        received_server_instructions,
+        ServerInstruction::KillSession,
+        server_receiver
+    );
+    let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
+    let received_plugin_instructions = Arc::new(Mutex::new(vec![]));
+    let plugin_thread = log_actions_in_thread!(
+        received_plugin_instructions,
+        PluginInstruction::Exit,
+        plugin_receiver
+    );
+    let marker_terminal_id = (pane_count - 1) as u32;
+    let rename_marker = |marker: &str| {
+        ScreenInstruction::RenamePaneWithPaneId(
+            PaneId::Terminal(marker_terminal_id),
+            marker.as_bytes().to_vec(),
+            None,
+        )
+    };
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::SubscribeToEvents {
+            client_id: 100,
+            filter: zellij_utils::session_events::CliEventFilter::default(),
+        });
+    let _ = mock_screen.to_screen.send(rename_marker(REPORT_MARKER));
+    for instruction in instructions {
+        let _ = mock_screen.to_screen.send(instruction);
+    }
+    let _ = mock_screen.to_screen.send(rename_marker("end-marker"));
+    let _ = mock_screen.to_screen.send(ScreenInstruction::Exit);
+    let _ = screen_thread.join();
+    mock_screen.teardown(vec![server_thread, plugin_thread]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !received_background_jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|job| matches!(job, BackgroundJob::Exit))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background jobs were not drained"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let reports_during_instructions = received_background_jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|job| {
+            terminal_title_in_report(job, marker_terminal_id).as_deref() == Some(REPORT_MARKER)
+        })
+        .count()
+        - 1;
+    let events = session_events_for(&mock_screen.os_input.server_to_client_messages, 100)
+        .into_iter()
+        .filter(|e| {
+            e["event"] != "session_ending"
+                && !(e["event"] == "pane_renamed"
+                    && e["pane_id"] == format!("terminal_{}", marker_terminal_id))
+        })
+        .collect();
+    EventListenerRun {
+        events,
+        reports_during_instructions,
+    }
+}
+
+#[test]
+fn listener_run_without_instructions_has_no_reports_or_events() {
+    let run = run_with_event_listener(2, vec![]);
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn focus_next_pane_reports_the_focus_change() {
+    let run = run_with_event_listener(2, vec![ScreenInstruction::FocusNextPane(1, None)]);
+    assert_eq!(run.reports_during_instructions, 1);
+    assert_eq!(event_names(&run.events), vec!["pane_focused"]);
+}
+
+#[test]
+fn focus_next_pane_with_a_single_pane_does_not_report() {
+    let run = run_with_event_listener(1, vec![ScreenInstruction::FocusNextPane(1, None)]);
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn toggling_fullscreen_by_pane_id_reports() {
+    let run = run_with_event_listener(
+        2,
+        vec![ScreenInstruction::TogglePaneIdFullscreen(PaneId::Terminal(
+            0,
+        ))],
+    );
+    assert_eq!(run.reports_during_instructions, 1);
+    assert!(event_names(&run.events).contains(&"pane_fullscreen_changed".to_owned()));
+}
+
+#[test]
+fn toggling_fullscreen_of_a_missing_pane_does_not_report() {
+    let run = run_with_event_listener(
+        2,
+        vec![ScreenInstruction::TogglePaneIdFullscreen(PaneId::Terminal(
+            42,
+        ))],
+    );
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn floating_a_pane_by_pane_id_reports() {
+    let run = run_with_event_listener(
+        2,
+        vec![ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(
+            PaneId::Terminal(0),
+        )],
+    );
+    assert_eq!(run.reports_during_instructions, 1);
+    assert!(event_names(&run.events).contains(&"pane_floating_changed".to_owned()));
+}
+
+#[test]
+fn moving_a_pane_between_layers_reports() {
+    let run = run_with_event_listener(
+        2,
+        vec![ScreenInstruction::MovePaneBetweenLayersForPaneId(
+            PaneId::Terminal(0),
+            Some(1),
+        )],
+    );
+    assert_eq!(run.reports_during_instructions, 1);
+    assert!(event_names(&run.events).contains(&"pane_floating_changed".to_owned()));
+}
+
+#[test]
+fn moving_a_missing_pane_between_layers_does_not_report() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::TogglePaneEmbedOrEjectForPaneId(PaneId::Terminal(42)),
+            ScreenInstruction::MovePaneBetweenLayersForPaneId(PaneId::Terminal(42), Some(1)),
+        ],
+    );
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn undoing_a_pane_rename_by_pane_id_reports_the_restored_title() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::RenamePaneWithPaneId(PaneId::Terminal(0), b"draft".to_vec(), None),
+            ScreenInstruction::UndoRenamePaneWithPaneId(PaneId::Terminal(0), None),
+        ],
+    );
+    assert_eq!(run.reports_during_instructions, 2);
+    assert_eq!(
+        event_names(&run.events),
+        vec!["pane_renamed", "pane_renamed"]
+    );
+    assert_eq!(run.events[0]["title"], "draft");
+    assert_eq!(run.events[1]["previous_title"], "draft");
+}
+
+#[test]
+fn undoing_a_pane_rename_that_changes_nothing_does_not_report() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::UndoRenamePaneWithPaneId(PaneId::Terminal(0), None),
+            ScreenInstruction::UndoRenamePaneWithPaneId(PaneId::Terminal(42), None),
+        ],
+    );
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn undoing_the_active_pane_rename_reports_only_when_the_title_changes() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::UndoRenamePane(1, None),
+            ScreenInstruction::RenamePaneWithPaneId(PaneId::Terminal(0), b"draft".to_vec(), None),
+            ScreenInstruction::UndoRenamePane(1, None),
+        ],
+    );
+    assert_eq!(run.reports_during_instructions, 2);
+    assert_eq!(
+        event_names(&run.events),
+        vec!["pane_renamed", "pane_renamed"]
+    );
+    assert_eq!(run.events[1]["previous_title"], "draft");
+}
+
+#[test]
+fn stacking_panes_reports() {
+    let run = run_with_event_listener(
+        3,
+        vec![ScreenInstruction::StackPanes(
+            vec![PaneId::Terminal(0), PaneId::Terminal(1)],
+            1,
+            None,
+        )],
+    );
+    assert!(run.reports_during_instructions >= 1);
+}
+
+#[test]
+fn stacking_missing_panes_does_not_report() {
+    let run = run_with_event_listener(
+        2,
+        vec![ScreenInstruction::StackPanes(
+            vec![PaneId::Terminal(41), PaneId::Terminal(42)],
+            1,
+            None,
+        )],
+    );
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn rerunning_a_running_or_missing_pane_does_not_report() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::RerunCommandPane(0, None),
+            ScreenInstruction::RerunCommandPane(42, None),
+        ],
+    );
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn rerunning_a_held_command_pane_reports() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::HoldPane(PaneId::Terminal(0), Some(1), RunCommand::default()),
+            ScreenInstruction::RerunCommandPane(0, None),
+        ],
+    );
+    assert!(run.reports_during_instructions >= 2);
+    assert!(event_names(&run.events).contains(&"pane_exited".to_owned()));
+}
+
+#[test]
+fn ordinary_writes_and_pastes_to_a_pane_do_not_report() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::WriteToPaneId(b"ls\r".to_vec(), PaneId::Terminal(0), None),
+            ScreenInstruction::WriteKeyToPaneId(
+                Some(zellij_utils::data::KeyWithModifier::new(
+                    zellij_utils::data::BareKey::Char('a'),
+                )),
+                b"a".to_vec(),
+                false,
+                PaneId::Terminal(0),
+                None,
+            ),
+            ScreenInstruction::Paste(b"pasted".to_vec(), Some(PaneId::Terminal(0)), 1, None),
+            ScreenInstruction::Paste(b"pasted".to_vec(), None, 1, None),
+        ],
+    );
+    assert_eq!(run.reports_during_instructions, 0);
+    assert!(run.events.is_empty(), "{:?}", run.events);
+}
+
+#[test]
+fn ctrl_c_written_to_a_held_pane_closes_it_and_reports() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::HoldPane(PaneId::Terminal(0), Some(1), RunCommand::default()),
+            ScreenInstruction::WriteToPaneId(vec![3], PaneId::Terminal(0), None),
+        ],
+    );
+    assert!(run.reports_during_instructions >= 2);
+    let names = event_names(&run.events);
+    assert!(names.contains(&"pane_closed".to_owned()), "{:?}", names);
+}
+
+#[test]
+fn typing_ctrl_c_into_a_held_pane_reports_its_closing() {
+    let run = run_with_event_listener(
+        2,
+        vec![
+            ScreenInstruction::HoldPane(PaneId::Terminal(0), Some(1), RunCommand::default()),
+            ScreenInstruction::WriteToPaneId(vec![3], PaneId::Terminal(0), None),
+        ],
+    );
+    let names = event_names(&run.events);
+    assert!(names.contains(&"pane_closed".to_owned()), "{:?}", names);
+}
+
+/// Sends `request` to a screen with two panes in its first tab and one in
+/// its second, and returns what the screen forwarded to the plugin thread.
+fn diagnostics_forwarded_for(
+    request: zellij_utils::diagnostics::DiagnosticsRequest,
+) -> (
+    zellij_utils::diagnostics::DiagnosticsReport,
+    crate::diagnostics::DiagnosticsReplyTo,
+) {
+    use crate::diagnostics::DiagnosticsReplyTo;
+    let size = Size { cols: 80, rows: 10 };
+    let mut initial_layout = TiledPaneLayout::default();
+    initial_layout.children_split_direction = SplitDirection::Vertical;
+    initial_layout.children = vec![TiledPaneLayout::default(), TiledPaneLayout::default()];
+    let mut mock_screen = MockScreen::new(size);
+    mock_screen.new_tab(TiledPaneLayout::default());
+    let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
+    let received_plugin_instructions = Arc::new(Mutex::new(vec![]));
+    let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
+    let plugin_thread = log_actions_in_thread!(
+        received_plugin_instructions,
+        PluginInstruction::Exit,
+        plugin_receiver
+    );
+    let reply_to = DiagnosticsReplyTo::Plugin {
+        plugin_id: 7,
+        client_id: 1,
+    };
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::RequestDiagnostics(
+            request,
+            reply_to.clone(),
+        ));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    mock_screen.teardown(vec![plugin_thread, screen_thread]);
+    let delivered = received_plugin_instructions
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|instruction| match instruction {
+            PluginInstruction::DeliverDiagnostics(report, to) => Some((report.clone(), to.clone())),
+            _ => None,
+        });
+    let (report, to) = delivered.expect("the screen forwarded a diagnostics report");
+    assert!(
+        matches!(
+            to,
+            DiagnosticsReplyTo::Plugin {
+                plugin_id: 7,
+                client_id: 1
+            }
+        ),
+        "{to:?}"
+    );
+    (report, to)
+}
+
+#[test]
+pub fn a_request_for_only_unknown_diagnostics_sections_is_answered_with_what_was_unsupported() {
+    use zellij_utils::diagnostics::{DiagnosticsRequest, DiagnosticsSection};
+    let (report, _) =
+        diagnostics_forwarded_for(DiagnosticsRequest::new(&[DiagnosticsSection::Unknown(99)]));
+    assert!(report.sections.is_empty(), "{report:?}");
+    assert!(report.panes.is_empty(), "{report:?}");
+    assert_eq!(
+        report.unsupported_sections,
+        vec![DiagnosticsSection::Unknown(99)]
+    );
+}
+
+#[test]
+pub fn a_cap_on_error_rows_reaches_the_plugin_thread_that_fills_them_in() {
+    use zellij_utils::diagnostics::{DiagnosticsRequest, DiagnosticsSection};
+    let (report, _) = diagnostics_forwarded_for(
+        DiagnosticsRequest::new(&[DiagnosticsSection::PluginErrors])
+            .with_error_records_per_plugin(1),
+    );
+    assert_eq!(report.error_records_per_plugin, Some(1));
+    let (report, _) =
+        diagnostics_forwarded_for(DiagnosticsRequest::new(&[DiagnosticsSection::PluginErrors]));
+    assert_eq!(report.error_records_per_plugin, None, "no cap asked");
+}
+
+#[test]
+pub fn a_diagnostics_request_reaches_the_plugin_thread_with_every_pane() {
+    use zellij_utils::diagnostics::{DiagnosticsRequest, DiagnosticsSection};
+    let (report, _) = diagnostics_forwarded_for(DiagnosticsRequest::new(&[
+        DiagnosticsSection::Panes,
+        DiagnosticsSection::Unknown(99),
+    ]));
+    assert_eq!(report.sections, vec![DiagnosticsSection::Panes]);
+    assert_eq!(
+        report.unsupported_sections,
+        vec![DiagnosticsSection::Unknown(99)]
+    );
+    let panes: Vec<_> = report
+        .panes
+        .iter()
+        .map(|pane| (pane.tab_position, pane.pane_id, pane.grid.is_some()))
+        .collect();
+    assert_eq!(
+        panes.len(),
+        3,
+        "two panes in the first tab, one in the second: {panes:?}"
+    );
+    assert!(
+        panes.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+        "ordered by tab: {panes:?}"
+    );
+    assert!(panes.iter().all(|(_, _, has_grid)| *has_grid), "{panes:?}");
+    assert!(
+        report.panes.iter().all(|pane| pane.grid_count == 1),
+        "a terminal pane keeps one grid"
+    );
+}
+
+#[test]
+pub fn the_memory_section_reports_the_shared_stores_against_their_limits() {
+    use crate::panes::cluster_table;
+    use crate::panes::kitty_graphics::store::DEFAULT_KITTY_STORE_QUOTA_BYTES;
+    use zellij_utils::diagnostics::{DiagnosticsRequest, DiagnosticsSection};
+    let (report, _) =
+        diagnostics_forwarded_for(DiagnosticsRequest::new(&[DiagnosticsSection::Memory]));
+    assert_eq!(report.sections, vec![DiagnosticsSection::Memory]);
+    assert!(
+        report.panes.is_empty(),
+        "the Panes section wasn't asked for"
+    );
+    let memory = report.memory.expect("the Memory section was filled in");
+    assert_eq!(
+        memory.grapheme_cluster_limit_bytes,
+        cluster_table::DEFAULT_BYTE_LIMIT as u64
+    );
+    assert_eq!(
+        memory.kitty_image_quota_bytes,
+        DEFAULT_KITTY_STORE_QUOTA_BYTES as u64
+    );
+    assert_eq!(memory.kitty_image_count, 0);
+    assert_eq!(
+        memory.process_rss_bytes, None,
+        "process memory is the plugin thread's to fill in"
+    );
+}
+
+#[test]
+pub fn the_clients_section_lists_attached_clients() {
+    use zellij_utils::diagnostics::{ClientKind, DiagnosticsRequest, DiagnosticsSection};
+    let (report, _) =
+        diagnostics_forwarded_for(DiagnosticsRequest::new(&[DiagnosticsSection::Clients]));
+    assert_eq!(report.sections, vec![DiagnosticsSection::Clients]);
+    let client = report
+        .clients
+        .iter()
+        .find(|client| client.client_id == 1)
+        .expect("the mock screen's client is listed");
+    assert_eq!(client.kind, ClientKind::Terminal);
+    assert!(!client.structured_frames);
+    assert_eq!(
+        client.output_backlog, None,
+        "the fake OS API keeps no client buffers"
+    );
+    assert_eq!(
+        client.output_backlog_limit,
+        crate::os_input_output::CLIENT_BUFFER_LIMIT as u64
+    );
+}
+
+#[test]
+pub fn the_queues_section_covers_the_screen_and_the_threads_it_sends_to() {
+    use zellij_utils::diagnostics::{DiagnosticsRequest, DiagnosticsSection};
+    let (report, _) =
+        diagnostics_forwarded_for(DiagnosticsRequest::new(&[DiagnosticsSection::Queues]));
+    assert_eq!(report.sections, vec![DiagnosticsSection::Queues]);
+    assert!(report.memory.is_none() && report.panes.is_empty());
+    let names: Vec<&str> = report
+        .queues
+        .iter()
+        .map(|queue| queue.name.as_str())
+        .collect();
+    assert_eq!(names.first(), Some(&"screen"));
+    assert!(names.contains(&"plugin"), "{names:?}");
 }

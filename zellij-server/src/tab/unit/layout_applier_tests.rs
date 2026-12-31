@@ -1500,7 +1500,7 @@ fn test_apply_layout_with_floating_panes() {
         None,
     );
 
-    let should_show_floating = applier
+    let (should_show_floating, _stack_orientations) = applier
         .apply_layout(
             tiled_layout,
             floating_layout,
@@ -1704,7 +1704,7 @@ fn test_apply_layout_with_mixed_tiled_and_floating_panes() {
         None,
     );
 
-    let should_show_floating = applier
+    let (should_show_floating, _stack_orientations) = applier
         .apply_layout(
             tiled_layout,
             floating_layout,
@@ -3047,7 +3047,7 @@ fn test_override_layout_basic_with_both_tiled_and_floating() {
 
     let retain_existing_terminal_panes = false;
     let retain_existing_plugin_panes = false;
-    let should_show_floating = applier
+    let (should_show_floating, _stack_orientations) = applier
         .override_layout(
             override_tiled,
             override_floating,
@@ -3191,7 +3191,7 @@ fn test_override_layout_hide_floating_panes_true() {
 
     let retain_existing_terminal_panes = false;
     let retain_existing_plugin_panes = false;
-    let should_show_floating = applier
+    let (should_show_floating, _stack_orientations) = applier
         .override_layout(
             override_tiled,
             override_floating,
@@ -3321,7 +3321,7 @@ fn test_override_layout_show_floating_panes() {
 
     let retain_existing_terminal_panes = false;
     let retain_existing_plugin_panes = false;
-    let should_show_floating = applier
+    let (should_show_floating, _stack_orientations) = applier
         .override_layout(
             override_tiled,
             override_floating,
@@ -7624,6 +7624,86 @@ fn test_borderless_plugins_filling_the_screen_leave_a_non_empty_viewport() {
 }
 
 #[test]
+fn test_stacked_borderless_plugins_at_bottom_are_offset_out_of_viewport() {
+    // the inner bottom bar has a lower id than the outer one, so it is looked at before
+    // the outer bar has been stripped and it is not yet on the edge of the viewport
+    let kdl_layout = r#"
+        layout {
+            pane size=1 borderless=true {
+                plugin location="zellij:status-bar"
+            }
+            pane split_direction="vertical" {
+                pane
+                pane
+            }
+            pane size=1 borderless=true {
+                plugin location="zellij:compact-bar"
+            }
+            pane size=1 borderless=true {
+                plugin location="zellij:tab-bar"
+            }
+        }
+    "#;
+    let size = Size {
+        cols: 100,
+        rows: 30,
+    };
+    let viewport = viewport_after_applying_layout_with_plugins(
+        kdl_layout,
+        vec![(1, None), (2, None)],
+        vec![
+            ("zellij:status-bar", 100),
+            ("zellij:compact-bar", 101),
+            ("zellij:tab-bar", 102),
+        ],
+        size,
+    );
+    assert_eq!(
+        viewport,
+        Viewport {
+            x: 0,
+            y: 1,
+            rows: 27,
+            cols: 100,
+        }
+    );
+}
+
+#[test]
+fn test_stacked_borderless_plugins_at_top_are_offset_out_of_viewport_in_any_order() {
+    let kdl_layout = r#"
+        layout {
+            pane size=1 borderless=true {
+                plugin location="zellij:tab-bar"
+            }
+            pane size=1 borderless=true {
+                plugin location="zellij:status-bar"
+            }
+            pane
+        }
+    "#;
+    let size = Size {
+        cols: 100,
+        rows: 30,
+    };
+    let viewport = viewport_after_applying_layout_with_plugins(
+        kdl_layout,
+        vec![(1, None)],
+        vec![("zellij:status-bar", 100), ("zellij:tab-bar", 101)],
+        size,
+    );
+    assert_eq!(
+        viewport,
+        Viewport {
+            x: 0,
+            y: 2,
+            rows: 28,
+            cols: 100,
+        }
+    );
+}
+
+#[test]
 fn test_override_tiled_retained_pane_without_room_is_floated() {
     let initial_kdl = r#"
         layout {
@@ -8015,7 +8095,8 @@ fn test_tiled_panes_that_do_not_fit_a_layout_are_floated_with_a_frame() {
                 .unwrap();
             panes_were_floated = applier
                 .apply_tiled_panes_layout_to_existing_panes(&one_pane_tiled)
-                .unwrap();
+                .unwrap()
+                .0;
         });
     assert!(panes_were_floated);
     assert_eq!(tiled_panes.visible_panes_count(), 1);
@@ -8165,7 +8246,7 @@ fn test_terminals_of_a_tiled_layout_that_fails_are_closed() {
         }
     "#,
     );
-    let mut result = Ok(false);
+    let mut result = Ok((false, HashMap::new()));
     let (tiled_panes, _floating_panes, pty_receiver) =
         run_with_layout_applier(Size { cols: 20, rows: 20 }, |applier| {
             result = applier.apply_layout(

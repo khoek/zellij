@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::deadline::{ProgressDeadline, CLIENT_SCREEN_PROGRESS};
 use zellij_server::panes::kitty_graphics::KittyImageStore;
@@ -46,6 +46,8 @@ const CELL_SIZE_REPLY: &[u8] = b"\x1b[6;21;8t";
 const GRAPHEME_CLUSTER_MODE_QUERY: &[u8] = b"\x1b[?2027$p";
 const PROGRAM_STATUS_QUERY: &[u8] = b"\x1b]7501;?\x1b\\";
 const PROGRAM_STATUS_REPLY: &[u8] = b"\x1b]7501;?\x1b\\";
+const TERMINAL_NAME_QUERY: &[u8] = b"\x1b[>q";
+const TERMINAL_NAME_REPLY: &[u8] = b"\x1bP>|xterm(390)\x1b\\";
 
 struct HostResponder {
     host_terminal: HostTerminal,
@@ -80,6 +82,9 @@ impl HostResponder {
             .iter()
             .map(|(query, reply)| (*query, reply.to_vec()))
             .collect();
+        if self.host_terminal != HostTerminal::Manual {
+            answers.push((TERMINAL_NAME_QUERY, TERMINAL_NAME_REPLY.to_vec()));
+        }
         if let HostTerminal::GraphemeClusterAware(value) = self.host_terminal {
             answers.push((
                 GRAPHEME_CLUSTER_MODE_QUERY,
@@ -207,7 +212,36 @@ impl ClientScreen {
         what: &str,
         predicate: impl Fn(&GridSnapshot) -> bool,
     ) -> GridSnapshot {
-        let mut deadline = ProgressDeadline::starting_now(CLIENT_SCREEN_PROGRESS);
+        self.wait_until_with(
+            what,
+            ProgressDeadline::starting_now(CLIENT_SCREEN_PROGRESS),
+            predicate,
+        )
+    }
+
+    pub fn wait_until_quiet_for_up_to(
+        &self,
+        what: &str,
+        quiet: Duration,
+        predicate: impl Fn(&GridSnapshot) -> bool,
+    ) -> GridSnapshot {
+        self.wait_until_with(
+            what,
+            ProgressDeadline::with_budgets(
+                CLIENT_SCREEN_PROGRESS,
+                quiet,
+                crate::hard_cap_timeout().max(quiet),
+            ),
+            predicate,
+        )
+    }
+
+    fn wait_until_with(
+        &self,
+        what: &str,
+        mut deadline: ProgressDeadline,
+        predicate: impl Fn(&GridSnapshot) -> bool,
+    ) -> GridSnapshot {
         let mut received_bytes = self.inner.received_bytes.lock().unwrap();
         loop {
             let size = *self.size.lock().unwrap();
@@ -322,6 +356,7 @@ pub struct CellStyle {
     pub dim: bool,
     pub italic: bool,
     pub bold: bool,
+    pub underline: bool,
     pub foreground: Option<AnsiCode>,
     pub background: Option<AnsiCode>,
 }
@@ -331,6 +366,7 @@ pub struct GridSnapshot {
     pub text: String,
     pub cursor: Option<CursorPosition>,
     pub styles: Vec<Vec<CellStyle>>,
+    pub styled_cells: Vec<Vec<zellij_server::styled_snapshot::StyledCell>>,
 }
 
 impl GridSnapshot {
@@ -430,6 +466,17 @@ impl GridSnapshot {
     pub fn lines(&self) -> Vec<String> {
         self.text.lines().map(|l| l.to_owned()).collect()
     }
+    pub fn styled_rows(&self, rows: &[usize]) -> String {
+        let selected: Vec<Vec<zellij_server::styled_snapshot::StyledCell>> = rows
+            .iter()
+            .filter_map(|row| self.styled_cells.get(*row).cloned())
+            .collect();
+        zellij_server::styled_snapshot::format_styled_cells(&selected)
+    }
+    pub fn styled_bar_rows(&self) -> String {
+        let last = self.styled_cells.len().saturating_sub(1);
+        self.styled_rows(&[0, last.saturating_sub(1), last])
+    }
 }
 
 impl std::fmt::Display for GridSnapshot {
@@ -440,8 +487,8 @@ impl std::fmt::Display for GridSnapshot {
 
 pub fn render_bytes(bytes: &[u8], win_size: Size) -> GridSnapshot {
     let mut terminal_pane = build_terminal_pane(win_size);
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut terminal_pane.grid, bytes);
+    let mut vte_parser = zellij_server::vt_parser::Parser::new();
+    vte_parser.feed(&mut terminal_pane.grid, bytes);
 
     let cursor = terminal_pane
         .cursor_coordinates()
@@ -463,6 +510,7 @@ pub fn render_bytes(bytes: &[u8], win_size: Size) -> GridSnapshot {
                 dim: matches!(character_style.dim, Some(AnsiCode::On)),
                 italic: matches!(character_style.italic, Some(AnsiCode::On)),
                 bold: matches!(character_style.bold, Some(AnsiCode::On)),
+                underline: matches!(character_style.underline, Some(AnsiCode::Underline(_))),
                 foreground: character_style.foreground,
                 background: character_style.background,
             });
@@ -481,10 +529,12 @@ pub fn render_bytes(bytes: &[u8], win_size: Size) -> GridSnapshot {
             text.push('\n');
         }
     }
+    let styled_cells = zellij_server::styled_snapshot::styled_cells(&output_lines);
     GridSnapshot {
         text,
         cursor,
         styles,
+        styled_cells,
     }
 }
 

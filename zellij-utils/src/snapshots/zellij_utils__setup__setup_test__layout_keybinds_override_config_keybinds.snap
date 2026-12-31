@@ -129,14 +129,18 @@ Config {
         support_kitty_keyboard_protocol: None,
         support_kitty_graphics_protocol: None,
         grapheme_clusters: None,
+        nested_session_host_check: None,
         mirror_resizes_source_pane: None,
         live_view_release_key: None,
         web_server: None,
         web_sharing: None,
         stacked_resize: None,
         stacked_pane_list: None,
+        stacked_pane_list_orientation: None,
         show_startup_tips: None,
+        redact_diagnostics: None,
         show_release_notes: None,
+        show_setup_screen: None,
         advanced_mouse_actions: None,
         mouse_scroll_resize: None,
         scroll_mode_sync: None,
@@ -212,6 +216,18 @@ Config {
                 location: Zellij(
                     PluginTag(
                         "context-menu",
+                    ),
+                ),
+                configuration: PluginUserConfiguration(
+                    {},
+                ),
+                initial_cwd: None,
+            },
+            "devtools": RunPlugin {
+                _allow_exec_host_cmd: false,
+                location: Zellij(
+                    PluginTag(
+                        "devtools",
                     ),
                 ),
                 configuration: PluginUserConfiguration(
@@ -447,6 +463,17 @@ Config {
                 ],
                 toggled_label: Some(
                     "Make tiled",
+                ),
+            },
+            Item {
+                label: "Show titles in a row",
+                actions: [
+                    ClickedPane(
+                        ToggleStackListOrientation,
+                    ),
+                ],
+                toggled_label: Some(
+                    "Show titles in a column",
                 ),
             },
             Separator,
@@ -5492,9 +5519,13 @@ Config {
     },
     terminal: TerminalConfig {
         font: None,
+        font_bold: None,
+        font_italic: None,
+        font_bold_italic: None,
         font_size: None,
         system_fonts: None,
         ligatures: None,
+        bidi: None,
         cursor_style: None,
         cursor_blink: None,
         paste_keys: None,
@@ -5509,6 +5540,8 @@ Config {
         opacity: None,
         opacity_mode: None,
         blur: None,
+        window_decorations: None,
+        titlebar_theme: None,
         macos_option_as_alt: None,
         theme: None,
         padding: None,
@@ -5554,10 +5587,12 @@ Config {
         tab_markers: None,
         idle_rule: None,
         done_threshold_secs: None,
+        track_commands: None,
         idle_activity_secs: None,
         idle_silence_secs: None,
         startup_card: None,
         tray_icon: None,
+        enabled: None,
         desktop_notifications: StatusMap {
             needs_you: None,
             failed: None,

@@ -46,14 +46,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -168,6 +160,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -436,14 +463,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -656,6 +675,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -953,14 +1007,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -1207,6 +1253,41 @@ Config {
                     'i',
                 ),
                 key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
                     Alt,
                 },
             }: [
@@ -1444,6 +1525,19 @@ Config {
             ],
             KeyWithModifier {
                 bare_key: Char(
+                    's',
+                ),
+                key_modifiers: {
+                    Shift,
+                },
+            }: [
+                ToggleStackListOrientation,
+                SwitchToMode {
+                    input_mode: Normal,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
                     't',
                 ),
                 key_modifiers: {
@@ -1605,14 +1699,6 @@ Config {
                 MoveFocusOrTab {
                     direction: Right,
                 },
-            ],
-            KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
             ],
             KeyWithModifier {
                 bare_key: Char(
@@ -1905,6 +1991,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -2266,14 +2387,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -2465,6 +2578,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -2746,14 +2894,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -2880,6 +3020,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -3142,14 +3317,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -3327,6 +3494,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -3633,14 +3835,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -3767,6 +3961,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -3994,14 +4223,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -4128,6 +4349,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -4373,14 +4629,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -4598,6 +4846,52 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {},
+            }: [
+                ToggleSessionCard,
+                SwitchToMode {
+                    input_mode: Normal,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -4877,6 +5171,38 @@ Config {
                 bare_key: Char(
                     't',
                 ),
+                key_modifiers: {},
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    't',
+                ),
                 key_modifiers: {
                     Ctrl,
                 },
@@ -5034,14 +5360,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -5168,6 +5486,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -5456,14 +5809,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -5578,6 +5923,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -5848,14 +6228,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     ' ',
                 ),
@@ -6081,6 +6453,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -6398,14 +6805,6 @@ Config {
                 },
             ],
             KeyWithModifier {
-                bare_key: F(
-                    9,
-                ),
-                key_modifiers: {},
-            }: [
-                ToggleSessionCard,
-            ],
-            KeyWithModifier {
                 bare_key: Char(
                     '+',
                 ),
@@ -6532,6 +6931,41 @@ Config {
             }: [
                 MoveFocusOrTab {
                     direction: Left,
+                },
+            ],
+            KeyWithModifier {
+                bare_key: Char(
+                    'i',
+                ),
+                key_modifiers: {
+                    Ctrl,
+                    Shift,
+                },
+            }: [
+                LaunchOrFocusPlugin {
+                    plugin: RunPlugin(
+                        RunPlugin {
+                            _allow_exec_host_cmd: false,
+                            location: Zellij(
+                                PluginTag(
+                                    "devtools",
+                                ),
+                            ),
+                            configuration: PluginUserConfiguration(
+                                {},
+                            ),
+                            initial_cwd: None,
+                        },
+                    ),
+                    should_float: true,
+                    move_to_focused_tab: true,
+                    should_open_in_place: false,
+                    close_replaced_pane: false,
+                    skip_cache: false,
+                    tab_id: None,
+                },
+                SwitchToMode {
+                    input_mode: Normal,
                 },
             ],
             KeyWithModifier {
@@ -6758,14 +7192,18 @@ Config {
         support_kitty_keyboard_protocol: None,
         support_kitty_graphics_protocol: None,
         grapheme_clusters: None,
+        nested_session_host_check: None,
         mirror_resizes_source_pane: None,
         live_view_release_key: None,
         web_server: None,
         web_sharing: None,
         stacked_resize: None,
         stacked_pane_list: None,
+        stacked_pane_list_orientation: None,
         show_startup_tips: None,
+        redact_diagnostics: None,
         show_release_notes: None,
+        show_setup_screen: None,
         advanced_mouse_actions: None,
         mouse_scroll_resize: None,
         scroll_mode_sync: None,
@@ -6975,6 +7413,7 @@ Config {
                         ),
                     ),
                 },
+                ribbon_hover: None,
                 table_title: StyleDeclaration {
                     base: Rgb(
                         (
@@ -7566,6 +8005,7 @@ Config {
                         ),
                     ),
                 },
+                ribbon_hover: None,
                 table_title: StyleDeclaration {
                     base: Rgb(
                         (
@@ -8157,6 +8597,7 @@ Config {
                         ),
                     ),
                 },
+                ribbon_hover: None,
                 table_title: StyleDeclaration {
                     base: Rgb(
                         (
@@ -8622,6 +9063,18 @@ Config {
                 ),
                 initial_cwd: None,
             },
+            "devtools": RunPlugin {
+                _allow_exec_host_cmd: false,
+                location: Zellij(
+                    PluginTag(
+                        "devtools",
+                    ),
+                ),
+                configuration: PluginUserConfiguration(
+                    {},
+                ),
+                initial_cwd: None,
+            },
             "filepicker": RunPlugin {
                 _allow_exec_host_cmd: false,
                 location: Zellij(
@@ -8850,6 +9303,17 @@ Config {
                 ],
                 toggled_label: Some(
                     "Make tiled",
+                ),
+            },
+            Item {
+                label: "Show titles in a row",
+                actions: [
+                    ClickedPane(
+                        ToggleStackListOrientation,
+                    ),
+                ],
+                toggled_label: Some(
+                    "Show titles in a column",
                 ),
             },
             Separator,
@@ -13781,9 +14245,13 @@ Config {
     },
     terminal: TerminalConfig {
         font: None,
+        font_bold: None,
+        font_italic: None,
+        font_bold_italic: None,
         font_size: None,
         system_fonts: None,
         ligatures: None,
+        bidi: None,
         cursor_style: None,
         cursor_blink: None,
         paste_keys: None,
@@ -13798,6 +14266,8 @@ Config {
         opacity: None,
         opacity_mode: None,
         blur: None,
+        window_decorations: None,
+        titlebar_theme: None,
         macos_option_as_alt: None,
         theme: None,
         padding: None,
@@ -13843,10 +14313,12 @@ Config {
         tab_markers: None,
         idle_rule: None,
         done_threshold_secs: None,
+        track_commands: None,
         idle_activity_secs: None,
         idle_silence_secs: None,
         startup_card: None,
         tray_icon: None,
+        enabled: None,
         desktop_notifications: StatusMap {
             needs_you: None,
             failed: None,

@@ -8,7 +8,8 @@ use super::generated_api::api::event::{
     AttentionCounts as ProtobufAttentionCounts, AttentionDetail as ProtobufAttentionDetail,
     CommandOutcome as ProtobufCommandOutcome, CommandState as ProtobufCommandState,
     CommandText as ProtobufCommandText, PaneAttention as ProtobufPaneAttention,
-    ProgramStatusRecord as ProtobufProgramStatusRecord, ReportedCwd as ProtobufReportedCwd,
+    ProgramStatusRecord as ProtobufProgramStatusRecord,
+    RememberedStatus as ProtobufRememberedStatus, ReportedCwd as ProtobufReportedCwd,
     RunningCommand as ProtobufRunningCommand, TabAttention as ProtobufTabAttention,
 };
 use super::generated_api::api::event::{
@@ -20,8 +21,8 @@ use super::generated_api::api::event::{
 use crate::attention::{
     AttentionCounts, AttentionDetail, AttentionSource, AttentionStatus, BlockedKind,
     CommandOutcome, CommandPhase, CommandResult, CommandState, CommandText, CommandTextSource,
-    CwdSource, MuteScope, PaneAttention, ProgramState, ProgramStatusRecord, ReportedCwd,
-    RunningCommand, TabAttention,
+    CwdSource, MuteScope, PaneAttention, ProgramState, ProgramStatusRecord, RememberedStatus,
+    ReportedCwd, RunningCommand, TabAttention,
 };
 use crate::attention::{AttentionItem, GlobalAttention, SessionAttention};
 use crate::session_history::{SessionArrival, SessionHistoryInfo};
@@ -89,6 +90,11 @@ impl From<PaneAttention> for ProtobufPaneAttention {
             ignore_output: attention.ignore_output,
             watched: attention.watched,
             from_watch: attention.from_watch,
+            remembered: attention.remembered.map(|r| ProtobufRememberedStatus {
+                status: r.status.as_str().to_owned(),
+                text: r.text,
+                since_ms: r.since_ms,
+            }),
         }
     }
 }
@@ -110,6 +116,11 @@ impl From<ProtobufPaneAttention> for PaneAttention {
             ignore_output: attention.ignore_output,
             watched: attention.watched,
             from_watch: attention.from_watch,
+            remembered: attention.remembered.map(|r| RememberedStatus {
+                status: AttentionStatus::from_str(&r.status).unwrap_or_default(),
+                text: r.text,
+                since_ms: r.since_ms,
+            }),
         }
     }
 }
@@ -359,6 +370,8 @@ impl TryFrom<GlobalAttention> for GlobalAttentionUpdatePayload {
                     Ok(ProtobufGlobalSessionAttention {
                         name: s.name,
                         attention: Some(s.attention.try_into()?),
+                        host_url: s.host.as_ref().map(|h| h.url.clone()),
+                        host_name: s.host.map(|h| h.name),
                     })
                 })
                 .collect::<Result<Vec<_>, &'static str>>()?,
@@ -370,6 +383,8 @@ impl TryFrom<GlobalAttention> for GlobalAttentionUpdatePayload {
                     rgb: (rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32,
                 })
                 .collect(),
+            attention_disabled: global.attention_disabled,
+            remote_problems: global.remote_problems,
         })
     }
 }
@@ -377,20 +392,25 @@ impl TryFrom<GlobalAttention> for GlobalAttentionUpdatePayload {
 impl TryFrom<GlobalAttentionUpdatePayload> for GlobalAttention {
     type Error = &'static str;
     fn try_from(payload: GlobalAttentionUpdatePayload) -> Result<Self, &'static str> {
-        let sessions = payload
-            .sessions
-            .into_iter()
-            .map(|s| {
-                Ok((
+        let mut sessions: Vec<(String, SessionAttention)> = vec![];
+        let mut remote: Vec<(crate::remote::RemoteHost, String, SessionAttention)> = vec![];
+        for s in payload.sessions {
+            let attention: SessionAttention = s
+                .attention
+                .map(|a| a.try_into())
+                .transpose()?
+                .unwrap_or_default();
+            match s.host_url {
+                Some(url) => remote.push((
+                    crate::remote::RemoteHost::new(url, s.host_name.unwrap_or_default()),
                     s.name,
-                    s.attention
-                        .map(|a| a.try_into())
-                        .transpose()?
-                        .unwrap_or_default(),
-                ))
-            })
-            .collect::<Result<Vec<(String, SessionAttention)>, &'static str>>()?;
-        let mut global = GlobalAttention::build(&payload.current_session, sessions);
+                    attention,
+                )),
+                None => sessions.push((s.name, attention)),
+            }
+        }
+        let mut global =
+            GlobalAttention::build_with_remote(&payload.current_session, sessions, remote);
         global.badge_colors = payload
             .badge_colors
             .iter()
@@ -400,6 +420,8 @@ impl TryFrom<GlobalAttentionUpdatePayload> for GlobalAttention {
                 Some((status, [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]))
             })
             .collect();
+        global.attention_disabled = payload.attention_disabled;
+        global.remote_problems = payload.remote_problems;
         Ok(global)
     }
 }
@@ -455,6 +477,7 @@ impl From<SessionHistoryInfo> for SessionHistoryUpdatePayload {
             arrived_from: info.arrived_from,
             arrival: info.arrival.and_then(|a| a.try_into().ok()),
             arrived_at_ms: info.arrived_at_ms,
+            home: info.home,
         }
     }
 }
@@ -469,6 +492,7 @@ impl From<SessionHistoryUpdatePayload> for SessionHistoryInfo {
             arrived_from: payload.arrived_from,
             arrival: payload.arrival.and_then(|a| a.try_into().ok()),
             arrived_at_ms: payload.arrived_at_ms,
+            home: payload.home,
         }
     }
 }
@@ -519,6 +543,7 @@ mod tests {
             arrived_from: Some("api".to_owned()),
             arrival: Some(SessionArrival::Back),
             arrived_at_ms: 9,
+            home: Some("A-laptop on laptop".to_owned()),
         };
         let payload: SessionHistoryUpdatePayload = info.clone().into();
         assert_eq!(SessionHistoryInfo::from(payload), info);
@@ -558,6 +583,11 @@ mod tests {
             ignore_output: true,
             watched: true,
             from_watch: false,
+            remembered: Some(RememberedStatus {
+                status: AttentionStatus::Done,
+                text: "done: refactor".to_owned(),
+                since_ms: 3,
+            }),
         };
         let protobuf: ProtobufPaneAttention = attention.clone().into();
         assert_eq!(PaneAttention::from(protobuf), attention);

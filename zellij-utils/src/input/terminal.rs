@@ -11,6 +11,50 @@ use crate::{kdl_get_child, kdl_get_child_entry_bool_value, kdl_get_child_entry_s
 
 use super::config::ConfigError;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BidiMode {
+    #[default]
+    Ltr,
+    Auto,
+    Off,
+}
+
+impl BidiMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, BidiMode::Off)
+    }
+
+    pub fn from_kdl(kdl: &KdlNode) -> Result<Self, ConfigError> {
+        let named = kdl
+            .entries()
+            .first()
+            .and_then(|entry| entry.value().as_string());
+        match named.map(str::to_ascii_lowercase).as_deref() {
+            Some("ltr") => Ok(BidiMode::Ltr),
+            Some("auto") => Ok(BidiMode::Auto),
+            Some("off") => Ok(BidiMode::Off),
+            _ => Err(ConfigError::new_kdl_error(
+                "bidi must be \"ltr\", \"auto\" or \"off\"".to_owned(),
+                kdl.span().offset(),
+                kdl.span().len(),
+            )),
+        }
+    }
+
+    pub fn to_kdl(&self) -> KdlNode {
+        let mut node = KdlNode::new("bidi");
+        node.push(KdlValue::String(
+            match self {
+                BidiMode::Ltr => "ltr",
+                BidiMode::Auto => "auto",
+                BidiMode::Off => "off",
+            }
+            .to_owned(),
+        ));
+        node
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorStyle {
     Block,
@@ -225,6 +269,47 @@ impl OpacityMode {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TitlebarTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl TitlebarTheme {
+    pub fn from_kdl(kdl: &KdlNode) -> Result<Self, ConfigError> {
+        let named = kdl
+            .entries()
+            .iter()
+            .next()
+            .and_then(|entry| entry.value().as_string());
+        match named.map(str::to_ascii_lowercase).as_deref() {
+            Some("system") => Ok(TitlebarTheme::System),
+            Some("light") => Ok(TitlebarTheme::Light),
+            Some("dark") => Ok(TitlebarTheme::Dark),
+            _ => Err(ConfigError::new_kdl_error(
+                "titlebar_theme must be \"system\", \"light\" or \"dark\"".to_owned(),
+                kdl.span().offset(),
+                kdl.span().len(),
+            )),
+        }
+    }
+
+    pub fn to_kdl(&self) -> KdlNode {
+        let mut node = KdlNode::new("titlebar_theme");
+        node.push(KdlValue::String(
+            match self {
+                TitlebarTheme::System => "system",
+                TitlebarTheme::Light => "light",
+                TitlebarTheme::Dark => "dark",
+            }
+            .to_owned(),
+        ));
+        node
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaddingColor {
     #[default]
     Background,
@@ -418,6 +503,8 @@ pub struct TerminalSettings {
     pub theme_dark: Option<Theme>,
     pub theme_light: Option<Theme>,
     pub explicit_hue: Option<ThemeHue>,
+    #[serde(default)]
+    pub on_force_close: Option<crate::input::options::OnForceClose>,
 }
 
 impl TerminalSettings {
@@ -428,6 +515,7 @@ impl TerminalSettings {
             theme_dark: config.theme_dark(),
             theme_light: config.theme_light(),
             explicit_hue: config.options.explicit_theme_hue,
+            on_force_close: config.options.on_force_close,
         }
     }
 
@@ -460,9 +548,13 @@ impl TerminalSettings {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalConfig {
     pub font: Option<String>,
+    pub font_bold: Option<String>,
+    pub font_italic: Option<String>,
+    pub font_bold_italic: Option<String>,
     pub font_size: Option<f32>,
     pub system_fonts: Option<bool>,
     pub ligatures: Option<bool>,
+    pub bidi: Option<BidiMode>,
     pub cursor_style: Option<CursorStyle>,
     pub cursor_blink: Option<bool>,
     pub paste_keys: Option<Vec<KeyWithModifier>>,
@@ -477,6 +569,8 @@ pub struct TerminalConfig {
     pub opacity: Option<f32>,
     pub opacity_mode: Option<OpacityMode>,
     pub blur: Option<bool>,
+    pub window_decorations: Option<bool>,
+    pub titlebar_theme: Option<TitlebarTheme>,
     pub macos_option_as_alt: Option<OptionAsAlt>,
     pub theme: Option<TerminalTheme>,
     pub padding: Option<f32>,
@@ -514,8 +608,15 @@ impl TerminalConfig {
     pub fn from_kdl(kdl: &KdlNode) -> Result<Self, ConfigError> {
         let mut window = TerminalConfig::default();
 
-        if let Some(font) = kdl_get_child_entry_string_value!(kdl, "font") {
-            window.font = Some(font.to_owned());
+        for (name, field) in [
+            ("font", &mut window.font),
+            ("font_bold", &mut window.font_bold),
+            ("font_italic", &mut window.font_italic),
+            ("font_bold_italic", &mut window.font_bold_italic),
+        ] {
+            if let Some(font) = kdl_get_child_entry_string_value!(kdl, name) {
+                *field = Some(font.to_owned());
+            }
         }
         if let Some(font_size) = kdl_get_child!(kdl, "font_size") {
             window.font_size = Some(font_size_from_kdl(font_size)?);
@@ -525,6 +626,9 @@ impl TerminalConfig {
         }
         if let Some(ligatures) = kdl_get_child_entry_bool_value!(kdl, "ligatures") {
             window.ligatures = Some(ligatures);
+        }
+        if let Some(bidi) = kdl_get_child!(kdl, "bidi") {
+            window.bidi = Some(BidiMode::from_kdl(bidi)?);
         }
         if let Some(cursor_style) = kdl_get_child!(kdl, "cursor_style") {
             window.cursor_style = Some(CursorStyle::from_kdl(cursor_style)?);
@@ -571,6 +675,12 @@ impl TerminalConfig {
         }
         if let Some(blur) = kdl_get_child_entry_bool_value!(kdl, "blur") {
             window.blur = Some(blur);
+        }
+        if let Some(decorations) = kdl_get_child_entry_bool_value!(kdl, "window_decorations") {
+            window.window_decorations = Some(decorations);
+        }
+        if let Some(titlebar_theme) = kdl_get_child!(kdl, "titlebar_theme") {
+            window.titlebar_theme = Some(TitlebarTheme::from_kdl(titlebar_theme)?);
         }
         if let Some(option_as_alt) = kdl_get_child!(kdl, "macos_option_as_alt") {
             window.macos_option_as_alt = Some(OptionAsAlt::from_kdl(option_as_alt)?);
@@ -670,10 +780,17 @@ impl TerminalConfig {
         let mut node = KdlNode::new("terminal");
         let mut children = KdlDocument::new();
 
-        if let Some(font) = &self.font {
-            let mut font_node = KdlNode::new("font");
-            font_node.push(KdlValue::String(font.clone()));
-            children.nodes_mut().push(font_node);
+        for (name, font) in [
+            ("font", &self.font),
+            ("font_bold", &self.font_bold),
+            ("font_italic", &self.font_italic),
+            ("font_bold_italic", &self.font_bold_italic),
+        ] {
+            if let Some(font) = font {
+                let mut font_node = KdlNode::new(name);
+                font_node.push(KdlValue::String(font.clone()));
+                children.nodes_mut().push(font_node);
+            }
         }
         if let Some(font_size) = self.font_size {
             let mut font_size_node = KdlNode::new("font_size");
@@ -693,6 +810,9 @@ impl TerminalConfig {
             let mut ligatures_node = KdlNode::new("ligatures");
             ligatures_node.push(KdlValue::Bool(ligatures));
             children.nodes_mut().push(ligatures_node);
+        }
+        if let Some(bidi) = self.bidi {
+            children.nodes_mut().push(bidi.to_kdl());
         }
         if let Some(cursor_style) = self.cursor_style {
             children.nodes_mut().push(cursor_style.to_kdl());
@@ -753,6 +873,14 @@ impl TerminalConfig {
             let mut blur_node = KdlNode::new("blur");
             blur_node.push(KdlValue::Bool(blur));
             children.nodes_mut().push(blur_node);
+        }
+        if let Some(decorations) = self.window_decorations {
+            let mut decorations_node = KdlNode::new("window_decorations");
+            decorations_node.push(KdlValue::Bool(decorations));
+            children.nodes_mut().push(decorations_node);
+        }
+        if let Some(titlebar_theme) = self.titlebar_theme {
+            children.nodes_mut().push(titlebar_theme.to_kdl());
         }
         if let Some(option_as_alt) = self.macos_option_as_alt {
             children.nodes_mut().push(option_as_alt.to_kdl());
@@ -880,9 +1008,13 @@ impl TerminalConfig {
     pub fn merge(&self, other: TerminalConfig) -> Self {
         let mut merged = self.clone();
         merged.font = other.font.or(merged.font);
+        merged.font_bold = other.font_bold.or(merged.font_bold);
+        merged.font_italic = other.font_italic.or(merged.font_italic);
+        merged.font_bold_italic = other.font_bold_italic.or(merged.font_bold_italic);
         merged.font_size = other.font_size.or(merged.font_size);
         merged.system_fonts = other.system_fonts.or(merged.system_fonts);
         merged.ligatures = other.ligatures.or(merged.ligatures);
+        merged.bidi = other.bidi.or(merged.bidi);
         merged.cursor_style = other.cursor_style.or(merged.cursor_style);
         merged.cursor_blink = other.cursor_blink.or(merged.cursor_blink);
         merged.paste_keys = other.paste_keys.or(merged.paste_keys);
@@ -897,6 +1029,8 @@ impl TerminalConfig {
         merged.opacity = other.opacity.or(merged.opacity);
         merged.opacity_mode = other.opacity_mode.or(merged.opacity_mode);
         merged.blur = other.blur.or(merged.blur);
+        merged.window_decorations = other.window_decorations.or(merged.window_decorations);
+        merged.titlebar_theme = other.titlebar_theme.or(merged.titlebar_theme);
         merged.macos_option_as_alt = other.macos_option_as_alt.or(merged.macos_option_as_alt);
         merged.theme = match (merged.theme, other.theme) {
             (Some(mine), Some(theirs)) => Some(mine.merge(theirs)),
@@ -1282,6 +1416,29 @@ mod tests {
     }
 
     #[test]
+    fn bidi_modes_parse_merge_and_reject_unknown_values() {
+        for (input, expected) in [
+            ("ltr", BidiMode::Ltr),
+            ("auto", BidiMode::Auto),
+            ("off", BidiMode::Off),
+            ("AUTO", BidiMode::Auto),
+        ] {
+            let parsed = section(&format!("terminal {{\n bidi \"{input}\"\n}}")).unwrap();
+            assert_eq!(parsed.bidi, Some(expected));
+        }
+        assert!(section("terminal {\n bidi \"rtl\"\n}").is_err());
+        assert!(section("terminal {\n bidi true\n}").is_err());
+
+        let auto = section("terminal {\n bidi \"auto\"\n}").unwrap();
+        let off = section("terminal {\n bidi \"off\"\n}").unwrap();
+        assert_eq!(auto.merge(off.clone()).bidi, Some(BidiMode::Off));
+        assert_eq!(
+            off.merge(TerminalConfig::default()).bidi,
+            Some(BidiMode::Off)
+        );
+    }
+
+    #[test]
     fn every_option_round_trips_through_kdl() {
         let parsed = section(
             r##"
@@ -1290,6 +1447,7 @@ mod tests {
                 font_size 18
                 system_fonts false
                 ligatures false
+                bidi "off"
                 cursor_style "bar"
                 cursor_blink true
                 paste_keys "Ctrl Shift v" "Shift Insert"
@@ -1321,6 +1479,7 @@ mod tests {
         assert_eq!(parsed.font_size, Some(18.0));
         assert_eq!(parsed.system_fonts, Some(false));
         assert_eq!(parsed.ligatures, Some(false));
+        assert_eq!(parsed.bidi, Some(BidiMode::Off));
         assert_eq!(parsed.cursor_style, Some(CursorStyle::Bar));
         assert_eq!(parsed.cursor_blink, Some(true));
         assert_eq!(
@@ -1382,6 +1541,29 @@ mod tests {
         assert_eq!(parsed.font_size, Some(13.5));
         let reparsed = section(&parsed.to_kdl().unwrap().to_string()).unwrap();
         assert_eq!(reparsed.font_size, Some(13.5));
+    }
+
+    #[test]
+    fn per_style_font_families_round_trip_through_kdl_and_merge() {
+        let parsed = section(
+            "terminal {\n font \"Regular Mono\"\n font_bold \"Bold Mono\"\n \
+             font_italic \"Italic Mono\"\n font_bold_italic \"Bold Italic Mono\"\n}",
+        )
+        .unwrap();
+        assert_eq!(parsed.font_bold.as_deref(), Some("Bold Mono"));
+        assert_eq!(parsed.font_italic.as_deref(), Some("Italic Mono"));
+        assert_eq!(parsed.font_bold_italic.as_deref(), Some("Bold Italic Mono"));
+        let emitted = parsed.to_kdl().unwrap().to_string();
+        assert_eq!(section(&emitted).unwrap(), parsed, "{}", emitted);
+
+        let merged = parsed.clone().merge(TerminalConfig {
+            font_italic: Some("Other".to_owned()),
+            ..TerminalConfig::default()
+        });
+        assert_eq!(merged.font_italic.as_deref(), Some("Other"));
+        assert_eq!(merged.font_bold.as_deref(), Some("Bold Mono"));
+        let kept = parsed.clone().merge(TerminalConfig::default());
+        assert_eq!(kept, parsed);
     }
 
     #[test]
@@ -2034,6 +2216,44 @@ mod tests {
         assert_eq!(merged.reuse_session_windows, Some(true));
         let kept = parsed.merge(TerminalConfig::default());
         assert_eq!(kept.reuse_session_windows, Some(false));
+    }
+
+    #[test]
+    fn window_decorations_round_trip_through_kdl_and_merge() {
+        let parsed = section("terminal {\n window_decorations false\n}").unwrap();
+        assert_eq!(parsed.window_decorations, Some(false));
+        let emitted = parsed.to_kdl().unwrap().to_string();
+        assert!(emitted.contains("window_decorations false"), "{}", emitted);
+        assert_eq!(section(&emitted).unwrap(), parsed, "{}", emitted);
+
+        let empty = section("terminal {\n}").unwrap();
+        assert_eq!(empty.window_decorations, None);
+
+        let merged = parsed.clone().merge(TerminalConfig {
+            window_decorations: Some(true),
+            ..TerminalConfig::default()
+        });
+        assert_eq!(merged.window_decorations, Some(true));
+        let kept = parsed.merge(TerminalConfig::default());
+        assert_eq!(kept.window_decorations, Some(false));
+    }
+
+    #[test]
+    fn titlebar_theme_round_trips_through_kdl_and_rejects_other_names() {
+        for (name, theme) in [
+            ("system", TitlebarTheme::System),
+            ("light", TitlebarTheme::Light),
+            ("Dark", TitlebarTheme::Dark),
+        ] {
+            let parsed =
+                section(&format!("terminal {{\n titlebar_theme \"{}\"\n}}", name)).unwrap();
+            assert_eq!(parsed.titlebar_theme, Some(theme), "{}", name);
+            let emitted = parsed.to_kdl().unwrap().to_string();
+            assert_eq!(section(&emitted).unwrap(), parsed, "{}", emitted);
+        }
+        assert!(section("terminal {\n titlebar_theme \"auto\"\n}").is_err());
+        assert_eq!(section("terminal {\n}").unwrap().titlebar_theme, None);
+        assert_eq!(TitlebarTheme::default(), TitlebarTheme::System);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::panes::kitty_graphics::KittyImageStore;
 use crate::panes::sixel::SixelImageStore;
 use crate::screen::{CopyOptions, ScreenInstruction};
 use crate::Arc;
-use zellij_utils::input::options::PaneFrameStyle;
+use zellij_utils::input::options::{PaneFrameStyle, StackListOrientation};
 
 use crate::{
     os_input_output::ServerOsApi, pane_groups::PaneGroups, panes::PaneId,
@@ -250,6 +250,7 @@ fn create_new_tab(size: Size, default_mode: ModeInfo) -> Tab {
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -349,6 +350,7 @@ fn create_new_tab_with_stacked_pane_list(
         character_cell_info,
         stacked_resize,
         stacked_pane_list,
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -444,6 +446,7 @@ fn create_new_tab_without_pane_frames(size: Size, default_mode: ModeInfo) -> Tab
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -552,6 +555,7 @@ fn create_new_tab_with_swap_layouts(
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -665,6 +669,7 @@ fn create_new_tab_with_os_api(
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -760,6 +765,7 @@ fn create_new_tab_with_layout(size: Size, default_mode: ModeInfo, layout: &str) 
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -869,6 +875,7 @@ fn create_new_tab_with_mock_pty_writer(
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -969,6 +976,7 @@ fn create_new_tab_with_sixel_support(
         character_cell_size,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -1031,8 +1039,8 @@ fn read_fixture(fixture_name: &str) -> Vec<u8> {
 
 use crate::panes::grid::Grid;
 use crate::panes::link_handler::LinkHandler;
+use crate::vt_parser;
 use insta::assert_snapshot;
-use vte;
 
 fn take_snapshot(ansi_instructions: &str, rows: usize, columns: usize, palette: Palette) -> String {
     let sixel_image_store = Rc::new(RefCell::new(SixelImageStore::default()));
@@ -1062,8 +1070,8 @@ fn take_snapshot(ansi_instructions: &str, rows: usize, columns: usize, palette: 
         osc8_hyperlinks,
         explicitly_disable_kitty_keyboard_protocol,
     );
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, ansi_instructions.as_bytes());
+    let mut vte_parser = vt_parser::Parser::new();
+    vte_parser.feed(&mut grid, ansi_instructions.as_bytes());
     format!("{:?}", grid)
 }
 
@@ -1100,8 +1108,8 @@ fn take_snapshot_with_sixel(
         osc8_hyperlinks,
         explicitly_disable_kitty_keyboard_protocol,
     );
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, ansi_instructions.as_bytes());
+    let mut vte_parser = vt_parser::Parser::new();
+    vte_parser.feed(&mut grid, ansi_instructions.as_bytes());
     format!("{:?}", grid)
 }
 
@@ -1135,8 +1143,8 @@ fn take_snapshot_and_cursor_position(
         osc8_hyperlinks,
         explicitly_disable_kitty_keyboard_protocol,
     );
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(&mut grid, ansi_instructions.as_bytes());
+    let mut vte_parser = vt_parser::Parser::new();
+    vte_parser.feed(&mut grid, ansi_instructions.as_bytes());
     let coords = grid
         .cursor_coordinates()
         .and_then(|(x, y, visible)| if visible { Some((x, y)) } else { None });
@@ -5207,6 +5215,91 @@ fn titles_frame_style_with_split_row_of_ui_panes_at_top() {
 #[test]
 fn no_frame_style_with_split_row_of_ui_panes_at_top() {
     let snapshot = render_split_row_of_ui_panes_at_top(PaneFrameStyle::None);
+    assert_snapshot!(snapshot);
+}
+
+#[test]
+fn no_frame_style_with_stacked_ui_panes_at_bottom_after_resize() {
+    // https://github.com/zellij-org/zellij/issues/6072
+    // the inner bottom bar has a lower pane id than the outer one: it must still be offset
+    // out of the viewport, or a boundary is drawn over the last row of the panes above it
+    let layout = r#"
+        layout {
+            pane size=1
+            pane split_direction="vertical" {
+                pane
+                pane
+            }
+            pane size=1
+            pane size=1
+        }
+    "#;
+    let size = Size {
+        cols: 100,
+        rows: 12,
+    };
+    let client_id = 1;
+    let mut tab = create_new_tab_with_layout(size, ModeInfo::default(), layout);
+    tab.set_pane_frames(PaneFrameStyle::None);
+    let mut panes_by_position: Vec<(usize, usize, u32)> = tab
+        .tiled_panes
+        .get_panes()
+        .filter_map(|(pane_id, pane)| match pane_id {
+            PaneId::Terminal(terminal_id) => Some((pane.y(), pane.x(), *terminal_id)),
+            PaneId::Plugin(_) => None,
+        })
+        .collect();
+    panes_by_position.sort_unstable();
+    let [(_, _, top_bar_id), (_, _, left_pane_id), (_, _, right_pane_id), (_, _, inner_bottom_bar_id), (_, _, outer_bottom_bar_id)] =
+        panes_by_position[..]
+    else {
+        panic!("unexpected panes: {:?}", panes_by_position);
+    };
+    assert!(
+        inner_bottom_bar_id < outer_bottom_bar_id,
+        "the inner bottom bar should come first in pane id order"
+    );
+    for bar_id in [top_bar_id, inner_bottom_bar_id, outer_bottom_bar_id] {
+        tab.set_pane_selectable(PaneId::Terminal(bar_id), false);
+    }
+    tab.handle_pty_bytes(top_bar_id, Vec::from("I am the top bar".as_bytes()))
+        .unwrap();
+    tab.handle_pty_bytes(
+        inner_bottom_bar_id,
+        Vec::from("I am the inner bottom bar".as_bytes()),
+    )
+    .unwrap();
+    tab.handle_pty_bytes(
+        outer_bottom_bar_id,
+        Vec::from("I am the outer bottom bar".as_bytes()),
+    )
+    .unwrap();
+    for pane_id in [left_pane_id, right_pane_id] {
+        tab.handle_pty_bytes(pane_id, Vec::from("\u{1b}[999;1HLAST-ROW".as_bytes()))
+            .unwrap();
+    }
+    let resized = Size {
+        cols: 102,
+        rows: 12,
+    };
+    tab.resize_whole_tab(resized).unwrap();
+    assert_eq!(
+        *tab.viewport.borrow(),
+        zellij_utils::pane_size::Viewport {
+            x: 0,
+            y: 1,
+            rows: 9,
+            cols: 102,
+        }
+    );
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    let snapshot = take_snapshot(
+        output.serialize().unwrap().get(&client_id).unwrap().ansi(),
+        resized.rows,
+        resized.cols,
+        Palette::default(),
+    );
     assert_snapshot!(snapshot);
 }
 
@@ -14599,6 +14692,724 @@ fn stack_member_pane_count(tab: &Tab) -> usize {
 }
 
 #[test]
+fn stack_orientation_from_layout_is_applied_to_new_stack_list() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane stacked=true stack_orientation="horizontal" {
+                pane focus=true
+                pane
+                pane
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let new_terminal_ids = vec![(1, None), (2, None), (3, None)];
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, new_terminal_ids)),
+    );
+
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+
+    assert_eq!(stack_member_pane_count(&tab), 3);
+    let orientations: Vec<StackListOrientation> =
+        tab.stack_lists.values().map(|l| l.orientation).collect();
+    assert_eq!(orientations, vec![StackListOrientation::Horizontal]);
+}
+
+#[test]
+fn adding_pane_to_one_member_layout_stack_keeps_horizontal_orientation() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane stacked=true stack_orientation="horizontal" {
+                pane focus=true
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, vec![(1, None)])),
+    );
+    let client_id = 1;
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+
+    tab.new_pane(
+        PaneId::Terminal(2),
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Stacked {
+            pane_id_to_stack_under: None,
+            borderless: None,
+            border_style: None,
+        },
+        Some(client_id),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(stack_member_pane_count(&tab), 2);
+    assert_eq!(tab.stack_lists.len(), 1);
+    assert_eq!(
+        tab.stack_lists.values().next().unwrap().orientation,
+        StackListOrientation::Horizontal
+    );
+}
+
+#[test]
+fn two_singleton_stacks_render_and_resize_like_plain_panes() {
+    let size = Size {
+        cols: 120,
+        rows: 38,
+    };
+    let stacked = r#"
+        layout {
+            pane split_direction="vertical" {
+                pane {
+                    pane focus=true
+                    pane stacked=true stack_orientation="horizontal" size="30%" { pane; }
+                }
+                pane stacked=true stack_orientation="vertical" size="40%" { pane; }
+            }
+        }
+    "#;
+    let plain = stacked
+        .replace(
+            "pane stacked=true stack_orientation=\"horizontal\" size=\"30%\" { pane; }",
+            "pane size=\"30%\"",
+        )
+        .replace(
+            "pane stacked=true stack_orientation=\"vertical\" size=\"40%\" { pane; }",
+            "pane size=\"40%\"",
+        );
+    let mut outputs = Vec::new();
+    for layout in [stacked, &plain] {
+        let (layout, _) = Layout::from_kdl(layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+        let mut tab = create_new_tab_with_stacked_pane_list(
+            size,
+            ModeInfo::default(),
+            false,
+            Some((layout, vec![(1, None), (2, None), (3, None)])),
+        );
+        tab.set_pane_frames(PaneFrameStyle::Titles);
+        tab.resize_whole_tab(size).unwrap();
+        for (id, x, y) in [(1, 0, 0), (2, 72, 0), (3, 0, 27)] {
+            let geom = tab
+                .tiled_panes
+                .get_pane(PaneId::Terminal(id))
+                .unwrap()
+                .position_and_size();
+            assert_eq!((geom.x, geom.y), (x, y), "pane {id} after resize");
+        }
+        let mut output = Output::default();
+        tab.render(&mut output, None).unwrap();
+        outputs.push(take_snapshot(
+            output.serialize().unwrap().get(&1).unwrap().ansi(),
+            size.rows,
+            size.cols,
+            Palette::default(),
+        ));
+    }
+    assert_eq!(
+        outputs[0], outputs[1],
+        "singleton stack titles and boundaries must render like plain panes"
+    );
+}
+
+#[test]
+fn two_singleton_stacks_keep_independent_orientations_when_extended() {
+    let size = Size {
+        cols: 120,
+        rows: 38,
+    };
+    let (layout, _) = Layout::from_kdl(
+        r#"
+        layout {
+            pane split_direction="vertical" {
+                pane {
+                    pane focus=true
+                    pane stacked=true stack_orientation="horizontal" size="30%" { pane; }
+                }
+                pane stacked=true stack_orientation="vertical" size="40%" { pane; }
+            }
+        }
+    "#,
+        Some("file_name.kdl".into()),
+        None,
+        None,
+    )
+    .unwrap()
+    .template
+    .unwrap();
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((layout, vec![(1, None), (2, None), (3, None)])),
+    );
+    for (root, added, orientation) in [
+        (3, 4, StackListOrientation::Horizontal),
+        (2, 5, StackListOrientation::Vertical),
+    ] {
+        tab.focus_pane_with_id(PaneId::Terminal(root), false, false, 1)
+            .unwrap();
+        tab.new_pane(
+            PaneId::Terminal(added),
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Stacked {
+                pane_id_to_stack_under: None,
+                borderless: None,
+                border_style: None,
+            },
+            Some(1),
+            None,
+        )
+        .unwrap();
+        let list = tab
+            .stack_lists
+            .values()
+            .find(|list| list.members.contains(&PaneId::Terminal(root)))
+            .unwrap();
+        assert_eq!(list.orientation, orientation);
+        assert!(list.members.contains(&PaneId::Terminal(added)));
+    }
+    assert_eq!(tab.stack_lists.len(), 2);
+}
+
+#[test]
+fn toggle_stack_list_orientation_flips_orientation_and_reserved_rows() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane stacked=true stack_orientation="horizontal" {
+                pane focus=true
+                pane
+                pane
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let new_terminal_ids = vec![(1, None), (2, None), (3, None)];
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, new_terminal_ids)),
+    );
+    let client_id = 1;
+
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+
+    let (stack_list_id, list) = tab.stack_lists.iter().next().unwrap();
+    let stack_list_id = *stack_list_id;
+    let visible = list.visible;
+    let member_count = list.members.len();
+    assert_eq!(list.orientation, StackListOrientation::Horizontal);
+    assert_eq!(
+        tab.reserved_top_rows.borrow().get(&visible),
+        Some(&1),
+        "a row of titles takes a single line"
+    );
+
+    assert!(tab.toggle_stack_list_orientation(client_id));
+    assert_eq!(
+        tab.stack_lists.get(&stack_list_id).unwrap().orientation,
+        StackListOrientation::Vertical
+    );
+    assert_eq!(
+        tab.reserved_top_rows.borrow().get(&visible),
+        Some(&(member_count + 1)),
+        "vertical list reserves one row per member plus a padding row"
+    );
+
+    assert!(tab.toggle_stack_list_orientation(client_id));
+    assert_eq!(
+        tab.stack_lists.get(&stack_list_id).unwrap().orientation,
+        StackListOrientation::Horizontal
+    );
+    assert_eq!(tab.reserved_top_rows.borrow().get(&visible), Some(&1));
+}
+
+#[test]
+fn stack_list_orientation_survives_degroupify_groupify_cycle() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane stacked=true stack_orientation="horizontal" {
+                pane focus=true
+                pane
+                pane
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let new_terminal_ids = vec![(1, None), (2, None), (3, None)];
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, new_terminal_ids)),
+    );
+
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    assert_eq!(stack_member_pane_count(&tab), 3);
+
+    tab.degroupify_all();
+    assert!(
+        tab.stack_lists.is_empty(),
+        "degroupify dissolves the stack list into a classic in-grid stack"
+    );
+
+    tab.groupify_all();
+    let orientations: Vec<StackListOrientation> =
+        tab.stack_lists.values().map(|l| l.orientation).collect();
+    assert_eq!(
+        orientations,
+        vec![StackListOrientation::Horizontal],
+        "groupify restores the remembered orientation instead of defaulting"
+    );
+}
+
+#[test]
+fn horizontal_stack_list_member_at_point_follows_entry_widths() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane stacked=true stack_orientation="horizontal" {
+                pane name="foo" focus=true
+                pane name="terminal"
+                pane name="界"
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let new_terminal_ids = vec![(1, None), (2, None), (3, None)];
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, new_terminal_ids)),
+    );
+
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+
+    let list = tab.stack_lists.values().next().unwrap();
+    let visible = list.visible;
+    let pane = tab.tiled_panes.get_pane(visible).unwrap();
+    let geom = pane.current_geom();
+    let offset = pane.get_content_offset();
+    let entry_x = geom.x + offset.left;
+    let entry_cols = geom
+        .cols
+        .as_usize()
+        .saturating_sub(offset.left + offset.right);
+    let row_layout = tab.stack_list_row_layout(list, entry_cols);
+    let entry_widths: Vec<usize> = row_layout.entries.iter().map(|entry| entry.width).collect();
+    assert_eq!(entry_widths, vec![5, 10, 4]);
+    assert_eq!((row_layout.hidden_before, row_layout.hidden_after), (0, 0));
+    let row_width = 5 + 1 + 10 + 1 + 4;
+    let first_entry_start = (entry_cols - row_width) / 2;
+    assert_eq!(row_layout.entries[0].x, first_entry_start);
+    let members = list.members.clone();
+
+    let second_tab_start = entry_x + first_entry_start + 6;
+    let second_member = list.members[1];
+    assert_eq!(
+        tab.stack_list_member_at_point(
+            visible,
+            &Position::new(geom.y as i32, second_tab_start as u16)
+        ),
+        second_member
+    );
+    assert_eq!(
+        tab.stack_list_member_at_point(
+            visible,
+            &Position::new(geom.y as i32 + 1, second_tab_start as u16)
+        ),
+        visible
+    );
+
+    let mut instructions = output
+        .serialize()
+        .unwrap()
+        .get(&1)
+        .unwrap()
+        .ansi()
+        .to_owned();
+    let mut redraw = Output::default();
+    tab.render(&mut redraw, None).unwrap();
+    if let Some(payload) = redraw.serialize().unwrap().get(&1) {
+        instructions.push_str(payload.ansi());
+    }
+    let rendered = take_snapshot(&instructions, size.rows, size.cols, Palette::default());
+    assert!(rendered.contains(" foo │ terminal │ 界"), "{}", rendered);
+    assert!(!rendered.contains('>'), "{}", rendered);
+
+    for member in &members[1..] {
+        assert!(tab.move_focus_right(1).unwrap());
+        assert_eq!(tab.get_active_pane_id(1), Some(*member));
+    }
+    for member in members[..members.len() - 1].iter().rev() {
+        assert!(tab.move_focus_left(1).unwrap());
+        assert_eq!(tab.get_active_pane_id(1), Some(*member));
+    }
+    for member in members {
+        tab.focus_pane_with_id(member, false, false, 1).unwrap();
+        let list = tab.stack_lists.values().next().unwrap();
+        for cols in [0, 1, 20] {
+            let entries = tab.stack_list_row_layout(list, cols).entries;
+            assert_eq!(entries.iter().any(|entry| entry.member == member), cols > 0);
+        }
+    }
+
+    tab.resize_whole_tab(Size { cols: 20, rows: 20 }).unwrap();
+    tab.focus_pane_with_id(PaneId::Terminal(3), false, false, 1)
+        .unwrap();
+    let mut resized = Output::default();
+    tab.render(&mut resized, None).unwrap();
+    let rendered = take_snapshot(
+        resized.serialize().unwrap().get(&1).unwrap().ansi(),
+        20,
+        20,
+        Palette::default(),
+    );
+    assert!(rendered.contains("‹1 "), "{}", rendered);
+    assert!(rendered.contains('界'), "{}", rendered);
+    let list = tab.stack_lists.values().next().unwrap();
+    let pane = tab.tiled_panes.get_pane(list.visible).unwrap();
+    let geom = pane.current_geom();
+    let offset = pane.get_content_offset();
+    let cols = geom.cols.as_usize() - offset.left - offset.right;
+    for entry in tab.stack_list_row_layout(list, cols).entries {
+        for x in entry.x..entry.x + entry.width {
+            assert_eq!(
+                tab.stack_list_member_at_point(
+                    list.visible,
+                    &Position::new(geom.y as i32, (geom.x + offset.left + x) as u16)
+                ),
+                entry.member
+            );
+        }
+    }
+}
+
+#[test]
+fn fullscreen_focus_follows_the_stack_list_orientation() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane split_direction="horizontal" {
+                pane stacked=true stack_orientation="horizontal" size="50%" {
+                    pane name="A" focus=true
+                    pane name="B"
+                    pane name="C"
+                }
+                pane name="D"
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let new_terminal_ids = vec![(1, None), (2, None), (3, None), (4, None)];
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, new_terminal_ids)),
+    );
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    let list = tab.stack_lists.values().next().unwrap();
+    let members = list.members.clone();
+    assert_eq!(list.orientation, StackListOrientation::Horizontal);
+    let a = members[0];
+    let b = members[1];
+    let d = PaneId::Terminal(2);
+    assert_eq!(tab.get_active_pane_id(1), Some(a));
+
+    assert!(tab.move_focus_right(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(b));
+    assert!(tab.move_focus_left(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(a));
+    assert!(tab.move_focus_down(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(d));
+
+    tab.focus_pane_with_id(a, false, false, 1).unwrap();
+    tab.toggle_active_pane_fullscreen(1);
+    assert!(tab.is_fullscreen_active());
+
+    assert!(tab.move_focus_right(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(b));
+    assert!(tab.is_fullscreen_active());
+    assert!(tab.move_focus_left(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(a));
+    assert!(tab.is_fullscreen_active());
+    assert!(tab.move_focus_down(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(d));
+    assert!(tab.is_fullscreen_active());
+
+    tab.toggle_active_pane_fullscreen(1);
+    tab.render(&mut output, None).unwrap();
+    tab.focus_pane_with_id(a, false, false, 1).unwrap();
+    assert!(tab.toggle_stack_list_orientation(1));
+    tab.toggle_active_pane_fullscreen(1);
+    assert!(tab.move_focus_down(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(b));
+    assert!(tab.is_fullscreen_active());
+}
+
+#[test]
+fn fullscreen_focus_move_keeps_fullscreen_when_the_tab_is_one_stack_list() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane stacked=true stack_orientation="horizontal" {
+                pane name="A" focus=true
+                pane name="B"
+                pane name="C"
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let new_terminal_ids = vec![(1, None), (2, None), (3, None)];
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, new_terminal_ids)),
+    );
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    let members = tab.stack_lists.values().next().unwrap().members.clone();
+    let a = members[0];
+    let b = members[1];
+    assert_eq!(tab.get_active_pane_id(1), Some(a));
+
+    tab.toggle_active_pane_fullscreen(1);
+    assert!(tab.is_fullscreen_active());
+
+    assert!(tab.move_focus_right(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(b));
+    assert!(tab.is_fullscreen_active());
+    assert!(tab.move_focus_left(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(a));
+    assert!(tab.is_fullscreen_active());
+}
+
+#[test]
+fn resize_after_fullscreen_focus_move_keeps_other_panes_hidden() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane split_direction="horizontal" {
+                pane stacked=true stack_orientation="horizontal" size="50%" {
+                    pane name="A" focus=true
+                    pane name="B"
+                    pane name="C"
+                }
+                pane name="D"
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let new_terminal_ids = vec![(1, None), (2, None), (3, None), (4, None)];
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, new_terminal_ids)),
+    );
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    let members = tab.stack_lists.values().next().unwrap().members.clone();
+    let b = members[1];
+
+    tab.toggle_active_pane_fullscreen(1);
+    assert!(tab.move_focus_right(1).unwrap());
+    assert_eq!(tab.get_active_pane_id(1), Some(b));
+    assert!(tab.is_fullscreen_active());
+
+    tab.resize(1, ResizeStrategy::new(Resize::Increase, None))
+        .unwrap();
+    assert!(tab.is_fullscreen_active());
+    assert_eq!(tab.tiled_panes.visible_panes_count(), 1);
+}
+
+#[test]
+fn stack_titles_are_found_and_toggled_through_any_member() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let base_layout = r#"
+        layout {
+            pane stacked=true stack_orientation="horizontal" {
+                pane name="foo" focus=true
+                pane name="bar"
+            }
+        }
+    "#;
+    let (base_layout, _base_floating_layout) =
+        Layout::from_kdl(base_layout, Some("file_name.kdl".into()), None, None)
+            .unwrap()
+            .template
+            .unwrap();
+    let mut tab = create_new_tab_with_stacked_pane_list(
+        size,
+        ModeInfo::default(),
+        true,
+        Some((base_layout, vec![(1, None), (2, None)])),
+    );
+    let mut output = Output::default();
+    tab.render(&mut output, None).unwrap();
+    let list = tab.stack_lists.values().next().unwrap().clone();
+    let hidden = *list.members.iter().find(|m| **m != list.visible).unwrap();
+    let geom = tab
+        .tiled_panes
+        .get_pane(list.visible)
+        .unwrap()
+        .current_geom();
+    let on_titles = Position::new(geom.y as i32, (geom.x + 2) as u16);
+    let below_titles = Position::new(geom.y as i32 + 1, (geom.x + 2) as u16);
+    assert!(tab.position_is_on_stack_list_titles(list.visible, &on_titles));
+    assert!(tab.position_is_on_stack_list_titles(hidden, &on_titles));
+    assert!(!tab.position_is_on_stack_list_titles(list.visible, &below_titles));
+
+    assert!(tab.toggle_stack_list_orientation_of_pane(hidden));
+    assert_eq!(
+        tab.stack_list_orientation_of_member(&list.visible),
+        Some(StackListOrientation::Vertical)
+    );
+    assert!(tab.position_is_on_stack_list_titles(list.visible, &below_titles));
+    assert!(!tab.toggle_stack_list_orientation_of_pane(PaneId::Terminal(99)));
+}
+
+#[test]
+fn stack_list_row_layout_centers_entries_that_fit() {
+    let members = [
+        (PaneId::Terminal(1), 3),
+        (PaneId::Terminal(2), 8),
+        (PaneId::Terminal(3), 2),
+    ];
+    let layout = super::layout_stack_list_row(&members, 1, 31);
+    let positions: Vec<(usize, usize)> = layout
+        .entries
+        .iter()
+        .map(|entry| (entry.x, entry.width))
+        .collect();
+    assert_eq!(positions, vec![(5, 5), (11, 10), (22, 4)]);
+    assert_eq!((layout.hidden_before, layout.hidden_after), (0, 0));
+}
+
+#[test]
+fn stack_list_row_layout_counts_hidden_entries_on_each_side() {
+    let members: Vec<(PaneId, usize)> = (1..=10).map(|id| (PaneId::Terminal(id), 4)).collect();
+    for selected in 0..members.len() {
+        let layout = super::layout_stack_list_row(&members, selected, 30);
+        let shown: Vec<PaneId> = layout.entries.iter().map(|entry| entry.member).collect();
+        assert!(
+            shown.contains(&members[selected].0),
+            "selected={}",
+            selected
+        );
+        assert_eq!(
+            layout.hidden_before + shown.len() + layout.hidden_after,
+            members.len()
+        );
+        let before = super::stack_list_row_overflow_width(layout.hidden_before);
+        let after = super::stack_list_row_overflow_width(layout.hidden_after);
+        let first = layout.entries.first().unwrap();
+        let last = layout.entries.last().unwrap();
+        assert!(first.x >= before, "selected={}", selected);
+        assert!(last.x + last.width + after <= 30, "selected={}", selected);
+        let selected_entry = layout
+            .entries
+            .iter()
+            .find(|entry| entry.member == members[selected].0)
+            .unwrap();
+        match (layout.hidden_before, layout.hidden_after) {
+            (0, _) => assert_eq!(first.x, 0, "selected={}", selected),
+            (_, 0) => assert_eq!(last.x + last.width, 30, "selected={}", selected),
+            _ => assert_eq!(selected_entry.x, (30 - 6) / 2, "selected={}", selected),
+        }
+    }
+}
+
+#[test]
 fn test_ctrl_scroll_up_merging_stacks_preserves_all_panes() {
     let size = Size {
         cols: 150,
@@ -15065,6 +15876,7 @@ fn create_new_tab_with_plugin_receiver(
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -16856,6 +17668,7 @@ fn create_new_tab_with_server_receiver(
         character_cell_info,
         stacked_resize,
         Rc::new(RefCell::new(false)),
+        StackListOrientation::default(),
         sixel_image_store,
         Rc::new(RefCell::new(KittyImageStore::default())),
         os_api,
@@ -17168,8 +17981,8 @@ fn osc99_grid_parses_and_stores_notification() {
     );
 
     // Feed OSC 99 through vte parser
-    let mut vte_parser = vte::Parser::new();
-    vte_parser.advance(
+    let mut vte_parser = vt_parser::Parser::new();
+    vte_parser.feed(
         &mut grid,
         b"\x1b]99;i=gridtest:p=title;Grid notification\x07",
     );
@@ -18961,6 +19774,96 @@ fn a_middle_click_on_an_unselectable_plugin_pane_does_not_start_a_drag() {
     tab.handle_mouse_event(&MouseEvent::new_left_press_event(terminal_point), client_id)
         .unwrap();
     assert_eq!(tab.selecting_with_mouse_in_pane, Some(PaneId::Terminal(1)));
+}
+
+fn mouse_event_kinds(events: &[zellij_utils::data::Mouse]) -> Vec<&'static str> {
+    use zellij_utils::data::Mouse;
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Mouse::LeftClick(..) => Some("click"),
+            Mouse::Hold(..) => Some("hold"),
+            Mouse::Release(..) => Some("release"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_client_leaving_mid_press_does_not_swallow_the_next_click_of_a_client_that_stays() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let leaving_client_id = 1;
+    let staying_client_id = 2;
+    let (mut tab, plugin_receiver) = tab_with_unselectable_plugin_pane(size, leaving_client_id);
+    tab.add_client(staying_client_id, None).unwrap();
+    let plugin_point = center_of_pane(&tab, PaneId::Plugin(7));
+    tab.handle_mouse_event(
+        &MouseEvent::new_left_press_event(plugin_point),
+        leaving_client_id,
+    )
+    .unwrap();
+    assert!(tab.mouse_gesture_is_held());
+
+    // e.g. the plugin is a tab bar that switched this client to another tab, where its release goes
+    let drained = tab.drain_connected_clients(Some(vec![leaving_client_id]));
+    assert_eq!(drained.len(), 1);
+    assert!(!tab.mouse_gesture_is_held());
+
+    while plugin_receiver.try_recv().is_ok() {}
+    tab.handle_mouse_event(
+        &MouseEvent::new_left_press_event(plugin_point),
+        staying_client_id,
+    )
+    .unwrap();
+    let events = mouse_events_sent_to_plugin(&plugin_receiver, 7);
+    assert_eq!(mouse_event_kinds(&events), vec!["click"], "{:?}", events);
+}
+
+#[test]
+fn a_drag_carries_on_when_another_client_leaves_the_tab() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let dragging_client_id = 1;
+    let leaving_client_id = 2;
+    let (mut tab, plugin_receiver) = tab_with_unselectable_plugin_pane(size, dragging_client_id);
+    tab.add_client(leaving_client_id, None).unwrap();
+    let plugin_point = center_of_pane(&tab, PaneId::Plugin(7));
+    let moved_point = Position::new(
+        plugin_point.line() as i32,
+        (plugin_point.column() + 3) as u16,
+    );
+    tab.handle_mouse_event(
+        &MouseEvent::new_left_press_event(plugin_point),
+        dragging_client_id,
+    )
+    .unwrap();
+
+    tab.drain_connected_clients(Some(vec![leaving_client_id]));
+    assert_eq!(tab.selecting_with_mouse_in_pane, Some(PaneId::Plugin(7)));
+
+    tab.handle_mouse_event(
+        &MouseEvent::new_left_motion_event(moved_point),
+        dragging_client_id,
+    )
+    .unwrap();
+    tab.handle_mouse_event(
+        &MouseEvent::new_left_release_event(moved_point),
+        dragging_client_id,
+    )
+    .unwrap();
+    assert!(!tab.mouse_gesture_is_held());
+    let events = mouse_events_sent_to_plugin(&plugin_receiver, 7);
+    assert_eq!(
+        mouse_event_kinds(&events),
+        vec!["click", "hold", "release"],
+        "{:?}",
+        events
+    );
 }
 
 #[test]

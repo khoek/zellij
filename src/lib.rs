@@ -1,4 +1,7 @@
 pub mod commands;
+mod double_click;
+#[cfg(target_os = "macos")]
+mod macos_app;
 #[cfg(test)]
 mod tests;
 
@@ -47,9 +50,15 @@ pub(crate) fn socket_dir_override(opts: &CliArgs) -> Option<&std::path::Path> {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    let login_environment_problem = macos_app::adopt_login_environment();
     configure_logger();
     create_config_and_cache_folders();
-    let opts = CliArgs::parse_for_distribution();
+    #[cfg(target_os = "macos")]
+    if let Some(problem) = login_environment_problem {
+        log::warn!("{}", problem);
+    }
+    let opts = double_click::reroute(CliArgs::parse_for_distribution());
     if let Some(socket_dir) = socket_dir_override(&opts) {
         std::env::set_var(zellij_utils::envs::SOCKET_DIR_ENV_KEY, socket_dir);
     }
@@ -74,6 +83,10 @@ fn main() {
         }
         if let Some(Command::Subscribe(subscribe_cli)) = opts.command {
             commands::subscribe_to_session(subscribe_cli, opts.session, config);
+            std::process::exit(0);
+        }
+        if let Some(Command::Events(events_cli)) = opts.command {
+            commands::stream_session_events(events_cli, opts.session);
             std::process::exit(0);
         }
         if let Some(Command::Prompt(prompt_cli)) = opts.command {
@@ -326,6 +339,7 @@ fn main() {
             .session
             .as_ref()
             .cloned()
+            .or_else(|| commands::session_of_this_pane(1))
             .or_else(|| envs::get_session_name().ok())
         {
             let config = Config::try_from(&opts).ok();
@@ -354,6 +368,8 @@ fn main() {
         opts.new_session_with_layout = None;
         opts.layout = Some(layout_for_new_session.clone());
         commands::start_client(opts);
+    } else if let Some(Command::Remote(remote_command)) = &opts.command {
+        commands::remote_command(remote_command.clone());
     } else if let Some(Command::Web(web_opts)) = &opts.command {
         if web_opts.get_start() {
             let daemonize = web_opts.daemonize;
@@ -385,6 +401,10 @@ fn main() {
             if let Some(port) = web_opts.port {
                 config_options.web_server_port = Some(port);
             }
+            if web_opts.cert.is_some() {
+                config_options.web_server_cert = web_opts.cert.clone();
+            }
+            commands::print_web_server_fingerprint(&config_options);
             let web_server_base_url = web_server_base_url_from_config(config_options);
             match commands::web_server_status(&web_server_base_url, web_opts.timeout) {
                 Ok(version) => {

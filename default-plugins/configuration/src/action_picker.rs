@@ -2,9 +2,9 @@ use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use zellij_tile::prelude::*;
 
 use crate::page::{
-    action_argument_range, action_display_text, is_click, is_move_key, is_plain, is_shift_tab,
-    mode_label, print_dim, short_action_text, truncate, typed, ColumnLayout, RowLook, RowScroll,
-    DIM,
+    action_argument_range, action_display_text, is_click, is_delete_key, is_move_key, is_plain,
+    is_shift_tab, mode_label, print_dim, short_action_text, truncate, typed, ColumnLayout, RowLook,
+    RowScroll, DIM,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +244,10 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
     ),
     plain("ToggleFocusNoUiFullscreen", "Fullscreen without any UI"),
     plain("TogglePaneFrames", "Show or hide pane frames"),
+    plain(
+        "ToggleStackListOrientation",
+        "Show the focused stack's titles in a row or in a column",
+    ),
     plain(
         "TogglePaneEmbedOrFloating",
         "Float or embed the focused pane",
@@ -536,6 +540,11 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
     menu_only(
         "IgnorePaneOutputByPaneId",
         "Ignore new output of the clicked pane",
+        &[],
+    ),
+    menu_only(
+        "ToggleStackListOrientationByPaneId",
+        "Show the clicked stack's titles in a row or in a column (stack titles only)",
         &[],
     ),
     menu_only(
@@ -1331,7 +1340,7 @@ impl ActionPicker {
         {
             self.actions.swap(self.selected, self.selected - 1);
             self.selected -= 1;
-        } else if is_plain(key, BareKey::Delete) && self.selected < self.actions.len() {
+        } else if is_delete_key(key) && self.selected < self.actions.len() {
             self.actions.remove(self.selected);
             self.selected = self.selected.min(self.row_count() - 1);
         } else if typed(key, 'a') {

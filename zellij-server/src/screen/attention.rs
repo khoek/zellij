@@ -160,11 +160,32 @@ impl Screen {
     pub(super) fn process_attention(&mut self) {
         let now = now_ms();
         let mut signals = vec![];
+        let mut typed = vec![];
         for tab in self.tabs.values_mut() {
             signals.extend(tab.pending_pane_signals.drain(..));
+            typed.extend(tab.take_typed_into());
+        }
+        for pane_id in typed {
+            self.attention.on_user_input(pane_id.into(), now);
         }
         for (pane_id, pane_signals) in signals {
             self.attention.on_signals(pane_id.into(), pane_signals, now);
+        }
+        self.flush_attention(true);
+    }
+
+    pub(crate) fn note_attention_input(&mut self) {
+        let typed: Vec<PaneId> = self
+            .tabs
+            .values_mut()
+            .flat_map(|tab| tab.take_typed_into())
+            .collect();
+        if typed.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        for pane_id in typed {
+            self.attention.on_user_input(pane_id.into(), now);
         }
         self.flush_attention(true);
     }
@@ -317,12 +338,37 @@ impl Screen {
             ));
     }
 
+    pub(crate) fn set_remote_attention(
+        &mut self,
+        remote: Vec<(zellij_utils::remote::RemoteHost, String, SessionAttention)>,
+    ) {
+        self.remote_attention = remote;
+        if let Some(global) = self.global_attention.clone() {
+            self.set_global_attention(global);
+        }
+    }
+
+    pub(crate) fn report_client_count_to_remote_service(&self) {
+        let count = self.connected_clients.borrow().len();
+        let _ = self
+            .bus
+            .senders
+            .send_to_background_jobs(BackgroundJob::Remote(
+                crate::remote_service::RemoteJob::Clients(count),
+            ));
+    }
+
     pub(crate) fn set_global_attention(&mut self, mut global: GlobalAttention) {
+        global = global.with_remote(self.remote_attention.clone());
+        global.remote_problems = self.remote_problems.clone();
         let colors = &self.attention.config().tray_badge_colors;
         global.badge_colors = zellij_utils::input::attention::BADGE_STATUSES
             .iter()
             .filter_map(|status| colors.get(*status).map(|rgb| (*status, rgb)))
             .collect();
+        if !self.attention.config().enabled() {
+            global = global.without_attention();
+        }
         if self.global_attention.as_ref() == Some(&global) {
             return;
         }
@@ -341,15 +387,14 @@ impl Screen {
             .as_ref()
             .map(|global| {
                 global
-                    .sessions
-                    .iter()
+                    .local_sessions()
                     .filter(|s| s.name != own)
                     .map(|s| (s.name.clone(), s.attention.clone()))
                     .collect()
             })
             .unwrap_or_default();
         sessions.push((own.clone(), self.session_attention()));
-        GlobalAttention::build(&own, sessions)
+        GlobalAttention::build_with_remote(&own, sessions, self.remote_attention.clone())
     }
 
     pub(crate) fn set_client_session_history(
@@ -386,13 +431,15 @@ impl Screen {
         let entry = self.client_session_histories.get(&client_id)?;
         let mut history = entry.history.clone();
         if let Some(global) = self.global_attention.as_ref() {
-            history.retain_sessions(|name| global.has_session(name));
+            history.retain_sessions(|name| {
+                !zellij_utils::session_history::is_local(name) || global.has_session(name)
+            });
         }
         let mut info = history.info(&self.session_name);
         info.arrived_from = entry.arrived_from.clone();
         info.arrival = entry.arrival.clone();
         info.arrived_at_ms = entry.arrived_at_ms;
-        Some(info)
+        Some(info.for_display())
     }
 
     pub(crate) fn report_session_histories(&mut self) {
@@ -470,6 +517,22 @@ impl Screen {
         else {
             return false;
         };
+        if let Some(host) = next.host.as_ref() {
+            return self
+                .bus
+                .senders
+                .send_to_background_jobs(BackgroundJob::Remote(
+                    crate::remote_service::RemoteJob::Command {
+                        client_id,
+                        command: zellij_utils::remote::RemoteCommand::Switch {
+                            url: host.url.clone(),
+                            session: next.session.clone(),
+                            pane_id: Some(next.item.pane_id),
+                        },
+                    },
+                ))
+                .is_ok();
+        }
         self.go_to_session_pane(client_id, &next.session, next.item.pane_id)
     }
 
@@ -529,8 +592,7 @@ impl Screen {
                     .as_ref()
                     .map(|global| {
                         global
-                            .sessions
-                            .iter()
+                            .local_sessions()
                             .filter(|s| s.name != own)
                             .map(|s| s.name.clone())
                             .collect()
@@ -891,7 +953,22 @@ impl Screen {
                 self.attention.tab_is_muted(*id as usize)
             },
             ContextMenuAction::Action(Action::MuteSession) => self.attention.session_is_muted(),
+            ContextMenuAction::ClickedPane(ClickedPaneAction::ToggleStackListOrientation) => {
+                clicked_any_pane
+                    .map(|pane_id| self.stack_titles_are_in_a_row(pane_id))
+                    .unwrap_or(false)
+            },
+            ContextMenuAction::Action(Action::ToggleStackListOrientationByPaneId { pane_id }) => {
+                self.stack_titles_are_in_a_row((*pane_id).into())
+            },
             _ => false,
+        })
+    }
+
+    fn stack_titles_are_in_a_row(&self, pane_id: PaneId) -> bool {
+        self.tabs.values().any(|tab| {
+            tab.stack_list_orientation_of_member(&pane_id)
+                == Some(zellij_utils::input::options::StackListOrientation::Horizontal)
         })
     }
 

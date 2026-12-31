@@ -25,17 +25,11 @@ mod stdin_handler_windows;
 pub mod web_client;
 
 use log::info;
-#[cfg(feature = "web_server_capability")]
-use std::env::current_exe;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "web_server_capability")]
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use zellij_utils::errors::FatalError;
-use zellij_utils::shared::web_server_base_url;
 
 pub use server_launch::{launch_style, spawn_server, spawn_server_with, LaunchStyle, ServerLaunch};
 
@@ -222,7 +216,6 @@ pub(crate) enum ClientInstruction {
     UnblockCliPipeInput(()), // String -> pipe name
     CliPipeOutput((), ()),   // String -> pipe name, String -> output
     QueryTerminalSize,
-    StartWebServer,
     #[allow(dead_code)] // we need the session name here even though we're not currently using it
     RenamedSession(String), // String -> new session name
     ConfigFileUpdated,
@@ -260,7 +253,6 @@ impl From<ServerToClientMsg> for ClientInstruction {
             },
             ServerToClientMsg::CliPipeOutput { .. } => ClientInstruction::CliPipeOutput((), ()),
             ServerToClientMsg::QueryTerminalSize => ClientInstruction::QueryTerminalSize,
-            ServerToClientMsg::StartWebServer => ClientInstruction::StartWebServer,
             ServerToClientMsg::RenamedSession { name } => ClientInstruction::RenamedSession(name),
             ServerToClientMsg::ConfigFileUpdated => ClientInstruction::ConfigFileUpdated,
             ServerToClientMsg::ForwardQueryToHost {
@@ -279,6 +271,7 @@ impl From<ServerToClientMsg> for ClientInstruction {
             // Subscribe-only messages — not handled by regular interactive clients
             ServerToClientMsg::PaneRenderUpdate { .. } => ClientInstruction::UnblockInputThread,
             ServerToClientMsg::SubscribedPaneClosed { .. } => ClientInstruction::UnblockInputThread,
+            ServerToClientMsg::SessionEvent { .. } => ClientInstruction::UnblockInputThread,
             ServerToClientMsg::SetSoftKeyboard { .. } => ClientInstruction::UnblockInputThread,
             ServerToClientMsg::MobileState { .. } => ClientInstruction::UnblockInputThread,
             ServerToClientMsg::HostTerminalThemeChanged { .. } => {
@@ -315,7 +308,6 @@ impl From<&ClientInstruction> for ClientContext {
             ClientInstruction::UnblockCliPipeInput(..) => ClientContext::UnblockCliPipeInput,
             ClientInstruction::CliPipeOutput(..) => ClientContext::CliPipeOutput,
             ClientInstruction::QueryTerminalSize => ClientContext::QueryTerminalSize,
-            ClientInstruction::StartWebServer => ClientContext::StartWebServer,
             ClientInstruction::RenamedSession(..) => ClientContext::RenamedSession,
             ClientInstruction::ConfigFileUpdated => ClientContext::ConfigFileUpdated,
             ClientInstruction::ForwardQueryToHost { .. } => ClientContext::ForwardQueryToHost,
@@ -337,104 +329,54 @@ impl ErrorInstruction for ClientInstruction {
     }
 }
 
-#[cfg(all(feature = "web_server_capability", not(windows)))]
-fn spawn_web_server(cli_args: &CliArgs) -> Result<String, String> {
-    let mut cmd = Command::new(current_exe().map_err(|e| e.to_string())?);
-    if let Some(config_file_path) = Config::config_file_path(cli_args) {
-        let config_file_path_exists = Path::new(&config_file_path).exists();
-        if !config_file_path_exists {
-            return Err(format!(
-                "Config file: {} does not exist",
-                config_file_path.display()
-            ));
-        }
-        // this is so that if Zellij itself was started with a different config file, we'll use it
-        // to start the webserver
-        cmd.arg("--config");
-        cmd.arg(format!("{}", config_file_path.display()));
-    }
-    cmd.arg("web");
-    cmd.arg("-d");
-    let output = cmd.output();
-    match output {
-        Ok(output) => {
-            if output.status.success() {
-                Ok(String::from_utf8_lossy(&output.stdout).to_string())
-            } else {
-                Err(String::from_utf8_lossy(&output.stderr).to_string())
-            }
-        },
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-/// On Windows, cmd.output() creates pipe handles for stdout/stderr. The child
-/// (zellij web -d) spawns a grandchild (the web server) which inherits these
-/// pipe handles. cmd.output() waits for EOF on the pipes, but the long-lived
-/// grandchild keeps them open — hanging forever.
-///
-/// Redirecting the grandchild's stdio to null is not sufficient: on Windows,
-/// CreateProcess with bInheritHandles=TRUE inherits ALL inheritable handles,
-/// not just the stdio handles specified in STARTUPINFO. The pipe handles leak
-/// through regardless of the grandchild's stdio configuration.
-///
-/// Use cmd.status() instead: no pipes are created, so nothing to hang on.
-#[cfg(all(feature = "web_server_capability", windows))]
-fn spawn_web_server(cli_args: &CliArgs) -> Result<String, String> {
-    let mut cmd = Command::new(current_exe().map_err(|e| e.to_string())?);
-    if let Some(config_file_path) = Config::config_file_path(cli_args) {
-        let config_file_path_exists = Path::new(&config_file_path).exists();
-        if !config_file_path_exists {
-            return Err(format!(
-                "Config file: {} does not exist",
-                config_file_path.display()
-            ));
-        }
-        cmd.arg("--config");
-        cmd.arg(format!("{}", config_file_path.display()));
-    }
-    cmd.arg("web");
-    cmd.arg("-d");
-    match cmd.status() {
-        Ok(status) => {
-            if status.success() {
-                Ok(String::new())
-            } else {
-                Err(format!(
-                    "Web server process exited with code: {}",
-                    status.code().unwrap_or(-1)
-                ))
-            }
-        },
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[cfg(not(feature = "web_server_capability"))]
-fn spawn_web_server(_cli_args: &CliArgs) -> Result<String, String> {
-    log::error!(
-        "This version of Zellij was compiled without web server support, cannot run web server!"
-    );
-    Ok("".to_owned())
-}
-
 fn ipc_pipe_length_error(ipc_pipe: &Path) -> Option<String> {
-    use zellij_utils::consts::ZELLIJ_SOCK_MAX_LENGTH;
-    let path_len = ipc_pipe.as_os_str().len();
+    use zellij_utils::consts::{
+        socket_path_length, SOCKET_PATH_LENGTH_UNIT, ZELLIJ_SOCK_MAX_LENGTH,
+    };
+    let path_len = socket_path_length(ipc_pipe);
     if path_len < ZELLIJ_SOCK_MAX_LENGTH {
         return None;
     }
+    let name = zellij_utils::distribution::name();
+    let (cause, example) = if cfg!(windows) {
+        (
+            "TEMP",
+            format!(
+                "$env:ZELLIJ_SOCKET_DIR = \"$env:LOCALAPPDATA\\Temp\\{}\"; {}",
+                name, name
+            ),
+        )
+    } else {
+        (
+            "$TMPDIR",
+            format!("ZELLIJ_SOCKET_DIR=/tmp/{} {}", name, name),
+        )
+    };
     Some(format!(
-        "Error: the IPC socket path is too long ({} bytes, max {}):\n  {}\n\n\
-         This is usually caused by a long $TMPDIR path.\n\
-         To fix this, set a shorter socket directory, eg.:\n  \
-         ZELLIJ_SOCKET_DIR=/tmp/{} {}",
+        "Error: the IPC socket path is too long ({} {}, max {}):\n  {}\n\n\
+         This is usually caused by a long {} path.\n\
+         To fix this, set a shorter socket directory, eg.:\n  {}",
         path_len,
+        SOCKET_PATH_LENGTH_UNIT,
         ZELLIJ_SOCK_MAX_LENGTH - 1,
         ipc_pipe.display(),
-        zellij_utils::distribution::name(),
-        zellij_utils::distribution::name()
+        cause,
+        example
     ))
+}
+
+pub(crate) fn connect_error_message(error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::NotFound {
+        return "Error: the session is not running".to_owned();
+    }
+    let mut message = format!("Error: cannot connect to the session: {}", error);
+    if cfg!(windows) {
+        message.push_str(
+            "\n\nA session started from an administrator console can only be reached from \
+             another administrator console.",
+        );
+    }
+    message
 }
 
 // Session sockets are named by a fixed-length session id rather than the session name, so
@@ -646,6 +588,7 @@ pub(crate) enum InputInstruction {
     },
     NestedSessionFrameFromHost(Vec<u8>),
     HostTerminalFocusChanged(bool),
+    HostTerminalClosed,
     Exit,
 }
 
@@ -655,6 +598,7 @@ pub async fn run_remote_client_terminal_loop(
     mut connections: remote_attach::WebSocketConnections,
     nested_session_name: Option<String>,
     host_contacted: Arc<std::sync::atomic::AtomicBool>,
+    nested_session_host_check: bool,
 ) -> Result<Option<ConnectToSession>, RemoteClientError> {
     use crate::os_input_output::{AsyncSignals, AsyncStdin};
 
@@ -690,8 +634,16 @@ pub async fn run_remote_client_terminal_loop(
     }
 
     let mut nested_frame_extractor = nested_session::NestedFrameExtractor::new();
+    let mut terminal_name_extractor = stdin_ansi_parser::TerminalNameExtractor::new();
     let mut reannounce_scheduler =
         nested_session::ReannounceScheduler::new(std::time::Instant::now());
+    if let Some(session_name) = &nested_session_name {
+        if !nested_session_host_check
+            && reannounce_scheduler.note_host_is_zellij(std::time::Instant::now())
+        {
+            crate::nested_reannounce::write_announce(&*os_input, session_name);
+        }
+    }
     let mut reannounce_check = tokio::time::interval(std::time::Duration::from_millis(
         nested_session::reannounce_check_interval_ms(),
     ));
@@ -704,6 +656,17 @@ pub async fn run_remote_client_terminal_loop(
                 match result {
                     Ok(buf) if !buf.is_empty() => {
                         let (cleaned, nested_frames) = nested_frame_extractor.extract(&buf);
+                        let (cleaned, terminal_name) = terminal_name_extractor.extract(&cleaned);
+                        if let (Some(terminal_name), Some(session_name)) =
+                            (terminal_name, &nested_session_name)
+                        {
+                            if nested_session::is_zellij_terminal_name(&terminal_name)
+                                && reannounce_scheduler
+                                    .note_host_is_zellij(std::time::Instant::now())
+                            {
+                                crate::nested_reannounce::write_announce(&*os_input, session_name);
+                            }
+                        }
                         for payload_bytes in nested_frames {
                             reannounce_scheduler.note_host_contact(std::time::Instant::now());
                             host_contacted.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -754,20 +717,7 @@ pub async fn run_remote_client_terminal_loop(
             _ = reannounce_check.tick() => {
                 if let Some(session_name) = &nested_session_name {
                     if reannounce_scheduler.on_tick(std::time::Instant::now()) {
-                        let announce = nested_session::NestedSessionMessage::Announce {
-                            session_name: session_name.clone(),
-                            capabilities: vec![
-                                nested_session::NestedSessionCapability::NestedControl,
-                                nested_session::NestedSessionCapability::HintReporting,
-                            ],
-                        };
-                        let mut stdout = os_input.get_stdout_writer();
-                        if stdout
-                            .write_all(&nested_session::encode_frame(&announce))
-                            .is_ok()
-                        {
-                            let _ = stdout.flush();
-                        }
+                        crate::nested_reannounce::write_announce(&*os_input, session_name);
                     }
                 }
             }
@@ -880,6 +830,13 @@ pub async fn run_remote_client_terminal_loop(
                             }
                             Ok(WebServerToWebClientControlMessage::Exit{ .. }) => {
                             }
+                            Ok(WebServerToWebClientControlMessage::NestedSessionFrame { payload_bytes }) => {
+                                if host_contacted.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let mut stdout = os_input.get_stdout_writer();
+                                    let _ = stdout.write_all(&nested_session::encode_frame_from_payload(&payload_bytes));
+                                    let _ = stdout.flush();
+                                }
+                            }
                             Err(e) => {
                                 log::debug!("Ignoring unrecognized control message: {}", e);
                             }
@@ -906,7 +863,7 @@ pub async fn run_remote_client_terminal_loop(
 
 #[cfg(feature = "web_server_capability")]
 pub fn start_remote_client(
-    mut os_input: Box<dyn ClientOsApi>,
+    os_input: Box<dyn ClientOsApi>,
     remote_session_url: &str,
     token: Option<String>,
     remember: bool,
@@ -914,6 +871,7 @@ pub fn start_remote_client(
     ca_cert: Option<std::path::PathBuf>,
     insecure: bool,
     async_worker_tasks: Option<usize>,
+    nested_session_host_check: bool,
 ) -> Result<Option<ConnectToSession>, RemoteClientError> {
     info!("Starting Zellij client!");
 
@@ -938,7 +896,87 @@ pub fn start_remote_client(
         remote_attach::Prompting::Interactive,
     )?;
 
-    let reconnect_to_session = None;
+    run_remote_session(
+        os_input,
+        connections,
+        remote_session_name,
+        runtime,
+        None,
+        nested_session_host_check,
+    )
+}
+
+#[cfg(feature = "web_server_capability")]
+pub fn start_remote_client_switch(
+    os_input: Box<dyn ClientOsApi>,
+    target: &ConnectToSession,
+    async_worker_tasks: Option<usize>,
+    nested_session_host_check: bool,
+) -> Result<Option<ConnectToSession>, RemoteClientError> {
+    info!("Switching to a remote Zellij session");
+    let return_to = target.way_back();
+    let Some(server_url) = target.remote_url.clone() else {
+        return Ok(return_to);
+    };
+    let session = target.name.clone().unwrap_or_default();
+    let Some((server, session_token)) = zellij_utils::remote_http::saved_login(&server_url) else {
+        log::error!("Not logged in to {}", server_url);
+        return Ok(return_to);
+    };
+    let trust = server.trust();
+    let (web_client_id, _) = match zellij_utils::remote_http::create_web_client(
+        &server.url,
+        &trust,
+        &session_token,
+        &session,
+        false,
+        "terminal",
+    ) {
+        Ok(created) => created,
+        Err(e) => {
+            log::error!("Could not open {} on {}: {}", session, server.url, e);
+            return Ok(return_to);
+        },
+    };
+    let runtime = crate::async_runtime(async_worker_tasks);
+    let connections = match runtime.block_on(remote_attach::websockets::connect_with_trust(
+        &web_client_id,
+        &session_token,
+        &server.url,
+        &session,
+        &trust,
+        remote_attach::ClientDeclaration {
+            size: Some(os_input.get_terminal_size()),
+            focus: target.pane_id,
+            came_from: remote_attach::came_from_label(target.switch_context.as_ref()),
+            ..Default::default()
+        },
+    )) {
+        Ok(connections) => connections,
+        Err(e) => {
+            log::error!("Could not connect to {}: {}", server.url, e);
+            return Ok(return_to);
+        },
+    };
+    run_remote_session(
+        os_input,
+        connections,
+        session,
+        runtime,
+        return_to,
+        nested_session_host_check,
+    )
+}
+
+#[cfg(feature = "web_server_capability")]
+fn run_remote_session(
+    mut os_input: Box<dyn ClientOsApi>,
+    connections: remote_attach::WebSocketConnections,
+    remote_session_name: String,
+    runtime: tokio::runtime::Handle,
+    reconnect_to_session: Option<ConnectToSession>,
+    nested_session_host_check: bool,
+) -> Result<Option<ConnectToSession>, RemoteClientError> {
     os_input.unset_raw_mode().unwrap();
 
     let mut stdout = os_input.get_stdout_writer();
@@ -961,30 +999,27 @@ pub fn start_remote_client(
     os_input.set_raw_mode();
     stdout.write_all(ENABLE_BRACKETED_PASTE.as_bytes()).unwrap();
     stdout.write_all(ENABLE_FOCUS_REPORTING.as_bytes()).unwrap();
-    let announce = nested_session::NestedSessionMessage::Announce {
-        session_name: remote_session_name.clone(),
-        capabilities: vec![
-            nested_session::NestedSessionCapability::NestedControl,
-            nested_session::NestedSessionCapability::HintReporting,
-        ],
-    };
-    stdout
-        .write_all(&nested_session::encode_frame(&announce))
-        .unwrap();
+    if nested_session_host_check {
+        stdout
+            .write_all(stdin_ansi_parser::TERMINAL_NAME_QUERY.as_bytes())
+            .unwrap();
+    }
     let _ = stdout.flush();
     let host_contacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    std::panic::set_hook({
-        use zellij_utils::errors::handle_panic;
-        let os_input = os_input.clone();
-        Box::new(move |info| {
-            os_input.disable_mouse().non_fatal();
-            os_input.restore_console_mode();
-            if let Ok(()) = os_input.unset_raw_mode() {
-                handle_panic::<ClientInstruction>(info, None);
-            }
-        })
-    });
+    if os_input.should_install_panic_hook() {
+        std::panic::set_hook({
+            use zellij_utils::errors::handle_panic;
+            let os_input = os_input.clone();
+            Box::new(move |info| {
+                os_input.disable_mouse().non_fatal();
+                os_input.restore_console_mode();
+                if let Ok(()) = os_input.unset_raw_mode() {
+                    handle_panic::<ClientInstruction>(info, None);
+                }
+            })
+        });
+    }
 
     let reset_controlling_terminal_state = |e: String, exit_status: i32| {
         os_input.disable_mouse().non_fatal();
@@ -1013,6 +1048,7 @@ pub fn start_remote_client(
         connections,
         Some(remote_session_name.clone()),
         host_contacted.clone(),
+        nested_session_host_check,
     ))?;
 
     if says_goodbye_to_host(
@@ -1169,8 +1205,8 @@ pub(crate) fn says_goodbye_to_host(host_contacted: bool, switching_sessions: boo
 pub fn start_client(
     mut os_input: Box<dyn ClientOsApi>,
     cli_args: CliArgs,
-    config: Config,          // saved to disk (or default?)
-    config_options: Options, // CLI options merged into (getting priority over) saved config options
+    config: Config,              // saved to disk (or default?)
+    mut config_options: Options, // CLI options merged into (getting priority over) saved config options
     info: ClientInfo,
     tab_position_to_focus: Option<usize>,
     pane_id_to_focus: Option<(u32, bool)>, // (pane_id, is_plugin)
@@ -1207,7 +1243,7 @@ pub fn start_client(
     let support_kitty_graphics_protocol = config_options
         .support_kitty_graphics_protocol
         .unwrap_or(true);
-    let should_start_web_server = config_options.web_server.map(|w| w).unwrap_or(false);
+    let nested_session_host_check = config_options.nested_session_host_check.unwrap_or(true);
     let mut reconnect_to_session = None;
     os_input.unset_raw_mode().unwrap();
 
@@ -1237,17 +1273,6 @@ pub fn start_client(
     config.env.set_vars();
 
     let full_screen_ws = os_input.get_terminal_size();
-
-    let web_server_ip = config_options
-        .web_server_ip
-        .unwrap_or_else(|| IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
-    let web_server_port = config_options.web_server_port.unwrap_or_else(|| 8082);
-    let has_certificate =
-        config_options.web_server_cert.is_some() && config_options.web_server_key.is_some();
-    let enforce_https_for_localhost = config_options.enforce_https_for_localhost.unwrap_or(false);
-    let dangerously_allow_web_serving_without_a_certificate = config_options
-        .dangerously_allow_web_serving_without_a_certificate
-        .unwrap_or(false);
 
     let terminal_teardown = TerminalTeardown {
         include_kitty_exit: !explicitly_disable_kitty_keyboard_protocol,
@@ -1280,14 +1305,11 @@ pub fn start_client(
         if let Err(e) = os_input.spawn_server(&*ipc_pipe, cli_args.debug) {
             exit_after_startup_error(Some(terminal_teardown), spawn_server_error_message(e));
         }
-        if should_start_web_server {
-            if let Err(e) = spawn_web_server(&cli_args) {
-                log::error!("Failed to start web server: {}", e);
-            }
-        }
     }
 
-    os_input.connect_to_server(&*ipc_pipe);
+    if let Err(e) = os_input.connect_to_server(&*ipc_pipe) {
+        exit_after_startup_error(Some(terminal_teardown), connect_error_message(e));
+    }
     os_input.send_to_server(first_msg);
 
     let mut command_is_executing = CommandIsExecuting::new();
@@ -1310,6 +1332,9 @@ pub fn start_client(
             .is_none()
             .then_some(own_session_name.clone()),
     );
+    if !nested_session_host_check {
+        nested_reannounce.note_host_is_zellij();
+    }
 
     let (send_client_instructions, receive_client_instructions): ChannelWithContext<
         ClientInstruction,
@@ -1336,11 +1361,11 @@ pub fn start_client(
         });
     }
 
-    let on_force_close = if pane_attachment.is_some() {
-        zellij_utils::input::options::OnForceClose::Detach
-    } else {
-        config_options.on_force_close.unwrap_or_default()
-    };
+    // Both the signal handler and the input loop can observe a closed host terminal.
+    if pane_attachment.is_some() {
+        config_options.on_force_close = Some(zellij_utils::input::options::OnForceClose::Detach);
+    }
+    let on_force_close = config_options.on_force_close.unwrap_or_default();
     let stdin_ansi_parser = Arc::new(Mutex::new(StdinAnsiParser::new()));
 
     let (resize_sender, resize_receiver) = std::sync::mpsc::channel::<()>();
@@ -1359,6 +1384,7 @@ pub fn start_client(
                     explicitly_disable_kitty_keyboard_protocol,
                     support_kitty_graphics_protocol,
                     !is_a_reconnect,
+                    nested_session_host_check,
                     Some(resize_sender),
                 )
             }
@@ -1621,27 +1647,6 @@ pub fn start_client(
                     new_size: os_input.get_terminal_size(),
                 });
             },
-            ClientInstruction::StartWebServer => {
-                let web_server_base_url = web_server_base_url(
-                    web_server_ip,
-                    web_server_port,
-                    has_certificate,
-                    enforce_https_for_localhost,
-                    dangerously_allow_web_serving_without_a_certificate,
-                );
-                match spawn_web_server(&cli_args) {
-                    Ok(_) => {
-                        let _ = os_input.send_to_server(ClientToServerMsg::WebServerStarted {
-                            base_url: web_server_base_url,
-                        });
-                    },
-                    Err(e) => {
-                        log::error!("Failed to start web_server: {}", e);
-                        let _ = os_input
-                            .send_to_server(ClientToServerMsg::FailedToStartWebServer { error: e });
-                    },
-                }
-            },
             ClientInstruction::ForwardQueryToHost {
                 token,
                 query_bytes,
@@ -1851,8 +1856,6 @@ pub fn start_server_detached(
     envs::set_zellij("0".to_string());
     config.env.set_vars();
 
-    let should_start_web_server = config_options.web_server.map(|w| w).unwrap_or(false);
-
     let (first_msg, ipc_pipe) = match info {
         ClientInfo::Resurrect(name, path_to_layout, force_run_commands, cwd) => {
             envs::set_session_name(name.clone());
@@ -1885,11 +1888,6 @@ pub fn start_server_detached(
             if let Err(e) = os_input.spawn_server(&*ipc_pipe, cli_args.debug) {
                 exit_after_startup_error(None, spawn_server_error_message(e));
             }
-            if should_start_web_server {
-                if let Err(e) = spawn_web_server(&cli_args) {
-                    log::error!("Failed to start web server: {}", e);
-                }
-            }
 
             let is_web_client = false;
 
@@ -1909,7 +1907,8 @@ pub fn start_server_detached(
                 config_file_path: Config::config_file_path(&cli_args),
                 config_dir: cli_args.config_dir.clone(),
                 should_ignore_config: cli_args.is_setup_clean(),
-                configuration_options: cli_args.options(),
+                // Only the command line's options: the server reads the config file itself.
+                configuration_options: zellij_utils::setup::command_line_options(&cli_args),
                 layout: layout_info.or_else(|| {
                     cli_args
                         .layout
@@ -1946,11 +1945,6 @@ pub fn start_server_detached(
             if let Err(e) = os_input.spawn_server(&*ipc_pipe, cli_args.debug) {
                 exit_after_startup_error(None, spawn_server_error_message(e));
             }
-            if should_start_web_server {
-                if let Err(e) = spawn_web_server(&cli_args) {
-                    log::error!("Failed to start web server: {}", e);
-                }
-            }
             let is_web_client = false;
 
             (
@@ -1967,7 +1961,10 @@ pub fn start_server_detached(
         },
     };
 
-    os_input.connect_to_server(&*ipc_pipe);
+    if let Err(e) = os_input.connect_to_server(&*ipc_pipe) {
+        eprintln!("{}", connect_error_message(e));
+        std::process::exit(1);
+    }
     os_input.send_to_server(first_msg);
 }
 

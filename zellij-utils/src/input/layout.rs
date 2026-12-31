@@ -19,6 +19,7 @@ use crate::{
     input::{
         command::RunCommand,
         config::{Config, ConfigError},
+        options::StackListOrientation,
     },
     pane_size::{Constraint, Dimension, PaneGeom},
     setup::{self},
@@ -30,7 +31,7 @@ use std::str::FromStr;
 
 use super::plugins::{canonical_run_plugin, PluginAliases, PluginTag, PluginsConfigError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::vec::Vec;
 use std::{
     fmt,
@@ -931,6 +932,7 @@ pub struct TiledPaneLayout {
     pub external_children_index: Option<usize>,
     pub children_are_stacked: bool,
     pub is_expanded_in_stack: bool,
+    pub stack_orientation: Option<StackListOrientation>,
     pub exclude_from_sync: Option<bool>,
     pub run_instructions_to_ignore: Vec<Option<Run>>,
     pub hide_floating_panes: bool, // only relevant if this is the base layout
@@ -1011,12 +1013,24 @@ impl TiledPaneLayout {
             pane_count
         }
     }
+    /// The panes `counts` keeps, judging each by what it runs.
+    pub fn pane_count_where(&self, counts: &dyn Fn(Option<&Run>) -> bool) -> usize {
+        if self.children.is_empty() {
+            usize::from(counts(self.run.as_ref()))
+        } else {
+            self.children
+                .iter()
+                .map(|child| child.pane_count_where(counts))
+                .sum()
+        }
+    }
     pub fn position_panes_in_space(
         &self,
         space: &PaneGeom,
         max_panes: Option<usize>,
         ignore_percent_split_sizes: bool,
         focus_layout_if_not_focused: bool,
+        stack_orientations: &mut HashMap<usize, StackListOrientation>,
     ) -> Result<Vec<(TiledPaneLayout, PaneGeom)>, &'static str> {
         let layouts = match max_panes {
             Some(max_panes) => {
@@ -1049,6 +1063,7 @@ impl TiledPaneLayout {
                     space,
                     ignore_percent_split_sizes,
                     &mut stack_id,
+                    stack_orientations,
                 )?
             },
             None => {
@@ -1059,6 +1074,7 @@ impl TiledPaneLayout {
                     space,
                     ignore_percent_split_sizes,
                     &mut stack_id,
+                    stack_orientations,
                 )?
             },
         };
@@ -1221,7 +1237,9 @@ impl TiledPaneLayout {
         }
     }
     pub fn truncate(&mut self, max_panes: usize) -> usize {
-        // returns remaining children length
+        if max_panes >= self.pane_count() {
+            return self.pane_count();
+        }
         // if max_panes is 1, it means there's only enough panes for this node,
         // if max_panes is 0, this is probably the root layout being called with 0 max panes
         if max_panes <= 1 {
@@ -1252,11 +1270,7 @@ impl TiledPaneLayout {
                 }
             }
         }
-        if self.children.len() > 0 {
-            self.children.len()
-        } else {
-            1 // just me
-        }
+        self.pane_count()
     }
     pub fn has_focused_node(&self) -> bool {
         if self.focus.map(|f| f).unwrap_or(false) {
@@ -1919,6 +1933,28 @@ impl Layout {
         }
         pane_count
     }
+    /// Like `pane_count`, for the panes `counts` keeps, judging each by what
+    /// it runs.
+    pub fn pane_count_where(&self, counts: &dyn Fn(Option<&Run>) -> bool) -> usize {
+        let mut pane_count = 0;
+        let tabs = self
+            .template
+            .iter()
+            .map(|(tiled, floating)| (tiled, floating))
+            .chain(
+                self.tabs
+                    .iter()
+                    .map(|(_, tiled, floating)| (tiled, floating)),
+            );
+        for (tiled_pane_layout, floating_panes) in tabs {
+            pane_count += tiled_pane_layout.pane_count_where(counts);
+            pane_count += floating_panes
+                .iter()
+                .filter(|floating| counts(floating.run.as_ref()))
+                .count();
+        }
+        pane_count
+    }
 }
 
 fn split_space(
@@ -1927,6 +1963,7 @@ fn split_space(
     total_space_to_split: &PaneGeom,
     ignore_percent_split_sizes: bool,
     next_stack_id: &mut usize,
+    stack_orientations: &mut HashMap<usize, StackListOrientation>,
 ) -> Result<Vec<(TiledPaneLayout, PaneGeom)>, &'static str> {
     let sizes: Vec<Option<SplitSize>> = if layout.children_are_stacked {
         let index_of_expanded_pane = layout.children.iter().position(|p| p.is_expanded_in_stack);
@@ -1999,6 +2036,9 @@ fn split_space(
     let stacked = if layout.children_are_stacked {
         let stack_id = *next_stack_id;
         *next_stack_id += 1;
+        if let Some(stack_orientation) = layout.stack_orientation {
+            stack_orientations.insert(stack_id, stack_orientation);
+        }
         Some(stack_id)
     } else {
         None
@@ -2072,6 +2112,7 @@ fn split_space(
                 total_space_to_split,
                 ignore_percent_split_sizes,
                 next_stack_id,
+                stack_orientations,
             )?;
             // add the only first child to pane_positions only adding the others after all the
             // childfree panes have been added so that the returned vec will be sorted breadth-first

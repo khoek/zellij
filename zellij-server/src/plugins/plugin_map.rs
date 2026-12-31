@@ -1,3 +1,7 @@
+use crate::plugins::api_trace::Reader as TraceReader;
+use crate::plugins::linear_memory::{
+    LinearMemoryGauge, LinearMemoryGauges, PluginLinearMemory, StoreRole, TrackedStoreLimits,
+};
 use crate::plugins::plugin_worker::MessageToWorker;
 use crate::plugins::PluginId;
 use std::io::Write;
@@ -9,7 +13,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use wasmi::{Instance, Store, StoreLimits};
+use wasmi::{Instance, Store};
 use wasmi_wasi::WasiCtx;
 
 use crate::{thread_bus::ThreadSenders, ClientId, SharedKeybinds};
@@ -53,6 +57,7 @@ pub struct PluginMap {
     plugin_metadata: HashMap<PluginId, PluginMetadata>,
     shared_assets: HashMap<PluginId, PluginAssets>,
     shared_blocking_calls: HashMap<PluginId, Arc<AtomicBool>>,
+    linear_memory: LinearMemoryGauges,
 }
 
 impl PluginMap {
@@ -320,6 +325,37 @@ impl PluginMap {
                 initial_cwd: metadata.plugin_config.initial_cwd.clone(),
             })
     }
+    /// Every store of `plugin_id`'s instances and workers registers here
+    /// once, when it is created.
+    pub fn register_linear_memory(
+        &mut self,
+        plugin_id: PluginId,
+        role: StoreRole,
+        gauge: LinearMemoryGauge,
+    ) {
+        self.linear_memory.register(plugin_id, role, gauge);
+    }
+    /// Linear memory of every plugin with a live store. For a shared plugin,
+    /// keyed by its instance id.
+    pub fn linear_memory_by_plugin(&mut self) -> BTreeMap<PluginId, PluginLinearMemory> {
+        self.linear_memory.by_plugin()
+    }
+    /// Whether this plugin instance is loaded and subscribes to
+    /// `event_type`: a shared plugin's instance (no client), or a plugin's
+    /// instance for one client. Takes no plugin's lock, only its
+    /// subscriptions'.
+    pub fn subscribes_to(&self, instance: TraceReader, event_type: EventType) -> bool {
+        let assets = match instance {
+            (plugin_id, None) => self.shared_assets.get(&plugin_id),
+            (plugin_id, Some(client_id)) => self.plugin_assets.get(&(plugin_id, client_id)),
+        };
+        assets.is_some_and(|(_, subscriptions, _)| {
+            subscriptions
+                .lock()
+                .map(|subscriptions| subscriptions.contains(&event_type))
+                .unwrap_or(false)
+        })
+    }
     pub fn list_plugins(&self) -> BTreeMap<PluginId, RunPlugin> {
         let mut plugin_ids_to_cmds: BTreeMap<u32, RunPlugin> = BTreeMap::new();
         for plugin_id in self.plugin_metadata.keys() {
@@ -361,8 +397,20 @@ pub struct PluginEnv {
     pub keybinds: SharedKeybinds,
     pub intercepting_key_presses: bool,
     pub pending_popup_size: Option<(usize, usize)>,
-    pub store_limits: StoreLimits,
+    pub store_limits: TrackedStoreLimits,
     pub shared: Option<SharedEnv>,
+    /// A worker's environment: it shares its plugin's id and client, but
+    /// receives no events.
+    pub is_worker: bool,
+    /// The errors this instance's commands run into, on their way to the
+    /// plugin thread.
+    pub error_reports: crate::plugins::error_log::ErrorReports,
+    /// The session's plugin API trace, shared by every plugin.
+    pub api_trace: super::api_trace::ApiTrace,
+    /// The plugin's panic hook reported a panic during the call running:
+    /// the trap it causes is that panic, recorded once already. Each store
+    /// has its own, so a panic tells only its own trap.
+    pub panic_reported: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -480,14 +528,55 @@ impl PluginEnv {
         )
     }
 
-    pub fn set_permissions(&mut self, permissions: HashSet<PermissionType>) {
-        self.permissions.lock().unwrap().replace(permissions);
+    pub fn grant_permissions(&mut self, permissions: impl IntoIterator<Item = PermissionType>) {
+        self.permissions
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashSet::new)
+            .extend(permissions);
+    }
+
+    /// This instance as a reader of the API trace: a shared plugin's one
+    /// instance reads for every client.
+    pub fn trace_reader(&self) -> TraceReader {
+        let client_id = self.shared.is_none().then_some(self.client_id);
+        (self.plugin_id, client_id)
+    }
+
+    /// Whether the plugin may read diagnostics and the API trace: it was
+    /// granted ReadDiagnostics, or it is built in.
+    pub fn may_read_diagnostics(&self) -> bool {
+        self.plugin.is_builtin()
+            || self
+                .permissions
+                .lock()
+                .map(|permissions| {
+                    permissions.as_ref().is_some_and(|permissions| {
+                        permissions.contains(&PermissionType::ReadDiagnostics)
+                    })
+                })
+                .unwrap_or(false)
     }
 }
 
 #[derive(Eq, PartialEq, Hash)]
 pub enum AtomicEvent {
     Resize,
+}
+
+fn built_against_0_45(store: &Store<PluginEnv>, instance: &Instance) -> bool {
+    lacks_contract_marker(&store.data().plugin.location, store, instance)
+}
+
+pub(crate) fn lacks_contract_marker<T>(
+    location: &zellij_utils::input::layout::RunPluginLocation,
+    store: &Store<T>,
+    instance: &Instance,
+) -> bool {
+    use zellij_utils::input::layout::RunPluginLocation;
+    use zellij_utils::plugin_api::released_contract::CONTRACT_MARKER_EXPORT;
+    let built_in = matches!(location, RunPluginLocation::Zellij(_));
+    !built_in && instance.get_export(store, CONTRACT_MARKER_EXPORT).is_none()
 }
 
 pub struct RunningPlugin {
@@ -497,10 +586,12 @@ pub struct RunningPlugin {
     pub columns: usize,
     next_event_ids: HashMap<AtomicEvent, usize>,
     last_applied_event_ids: HashMap<AtomicEvent, usize>,
+    pub built_against_0_45: bool,
 }
 
 impl RunningPlugin {
     pub fn new(store: Store<PluginEnv>, instance: Instance, rows: usize, columns: usize) -> Self {
+        let built_against_0_45 = built_against_0_45(&store, &instance);
         RunningPlugin {
             store,
             instance,
@@ -508,6 +599,7 @@ impl RunningPlugin {
             columns,
             next_event_ids: HashMap::new(),
             last_applied_event_ids: HashMap::new(),
+            built_against_0_45,
         }
     }
     pub fn next_event_id(&mut self, atomic_event: AtomicEvent) -> usize {
@@ -546,5 +638,67 @@ impl RunningPlugin {
     }
     pub fn intercepting_key_presses(&self) -> bool {
         self.store.data().intercepting_key_presses
+    }
+}
+
+#[cfg(test)]
+mod released_contract_detection_tests {
+    use super::lacks_contract_marker;
+    use std::path::PathBuf;
+    use wasmi::{Engine, Linker, Module, Store};
+    use zellij_utils::data::PluginTag;
+    use zellij_utils::input::layout::RunPluginLocation;
+    use zellij_utils::plugin_api::released_contract::CONTRACT_MARKER_EXPORT;
+
+    fn module_exporting(names: &[&str]) -> Vec<u8> {
+        let mut exports = vec![names.len() as u8];
+        for name in names {
+            exports.push(name.len() as u8);
+            exports.extend_from_slice(name.as_bytes());
+            exports.extend_from_slice(&[0, 0]);
+        }
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        bytes.extend_from_slice(&[1, 4, 1, 0x60, 0, 0]);
+        bytes.extend_from_slice(&[3, 2, 1, 0]);
+        bytes.push(7);
+        bytes.push(exports.len() as u8);
+        bytes.extend(exports);
+        bytes.extend_from_slice(&[10, 4, 1, 2, 0, 0x0b]);
+        bytes
+    }
+
+    fn lacks_marker(location: RunPluginLocation, exports: &[&str]) -> bool {
+        let engine = Engine::default();
+        let module = Module::new(&engine, &module_exporting(exports)[..]).expect("valid module");
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::<()>::new(&engine)
+            .instantiate_and_start(&mut store, &module)
+            .expect("instantiates");
+        lacks_contract_marker(&location, &store, &instance)
+    }
+
+    #[test]
+    fn a_plugin_without_the_contract_marker_is_treated_as_built_against_0_45() {
+        let file = RunPluginLocation::File(PathBuf::from("/plugins/old.wasm"));
+        assert!(lacks_marker(
+            file.clone(),
+            &["load", "update", "render", "plugin_version"]
+        ));
+        assert!(!lacks_marker(
+            file,
+            &[
+                "load",
+                "update",
+                "render",
+                "plugin_version",
+                CONTRACT_MARKER_EXPORT
+            ]
+        ));
+    }
+
+    #[test]
+    fn built_in_plugins_are_never_treated_as_built_against_0_45() {
+        let built_in = RunPluginLocation::Zellij(PluginTag::new("status-bar"));
+        assert!(!lacks_marker(built_in, &["load", "update", "render"]));
     }
 }

@@ -10,7 +10,8 @@ use zellij_utils::nested_session::{
 
 #[derive(Clone)]
 pub struct NestedReannounce {
-    enabled: bool,
+    os_input: Box<dyn ClientOsApi>,
+    session_name: Option<String>,
     scheduler: Arc<Mutex<ReannounceScheduler>>,
     wakeup: Arc<Condvar>,
     stop: Arc<AtomicBool>,
@@ -20,29 +21,17 @@ pub struct NestedReannounce {
 impl NestedReannounce {
     pub fn spawn(os_input: Box<dyn ClientOsApi>, session_name: Option<String>) -> Self {
         let handle = NestedReannounce {
-            enabled: session_name.is_some(),
+            os_input: os_input.clone(),
+            session_name: session_name.clone(),
             scheduler: Arc::new(Mutex::new(ReannounceScheduler::new(Instant::now()))),
             wakeup: Arc::new(Condvar::new()),
             stop: Arc::new(AtomicBool::new(false)),
             thread: Arc::new(Mutex::new(None)),
         };
-        // A pane attachment exposes an application, not a nested session. It must not emit
-        // discovery frames or accept host contact that could enable later control frames.
+        // Pane attachments must stay silent even when the host identifies itself as Zellij.
         let Some(session_name) = session_name else {
             return handle;
         };
-        let announce = NestedSessionMessage::Announce {
-            session_name: session_name.clone(),
-            capabilities: vec![
-                NestedSessionCapability::NestedControl,
-                NestedSessionCapability::HintReporting,
-            ],
-        };
-        let mut stdout = os_input.get_stdout_writer();
-        stdout
-            .write_all(&nested_session::encode_frame(&announce))
-            .unwrap();
-        let _ = stdout.flush();
         let scheduler = handle.scheduler.clone();
         let wakeup = handle.wakeup.clone();
         let stop = handle.stop.clone();
@@ -52,7 +41,9 @@ impl NestedReannounce {
                 let check_interval = Duration::from_millis(reannounce_check_interval_ms());
                 loop {
                     let mut current = scheduler.lock().unwrap();
-                    while !stop.load(Ordering::Relaxed) && current.budget_exhausted() {
+                    while !stop.load(Ordering::Relaxed)
+                        && (current.awaiting_host_identity() || current.budget_exhausted())
+                    {
                         current = wakeup.wait(current).unwrap();
                     }
                     if stop.load(Ordering::Relaxed) {
@@ -67,28 +58,30 @@ impl NestedReannounce {
                     if !should_announce {
                         continue;
                     }
-                    let announce = NestedSessionMessage::Announce {
-                        session_name: session_name.clone(),
-                        capabilities: vec![
-                            NestedSessionCapability::NestedControl,
-                            NestedSessionCapability::HintReporting,
-                        ],
-                    };
-                    let mut stdout = os_input.get_stdout_writer();
-                    if stdout
-                        .write_all(&nested_session::encode_frame(&announce))
-                        .is_ok()
-                    {
-                        let _ = stdout.flush();
-                    }
+                    write_announce(&*os_input, &session_name);
                 }
             });
         *handle.thread.lock().unwrap() = thread.ok();
         handle
     }
 
+    pub fn note_host_is_zellij(&self) {
+        let Some(session_name) = &self.session_name else {
+            return;
+        };
+        let first_identification = self
+            .scheduler
+            .lock()
+            .unwrap()
+            .note_host_is_zellij(Instant::now());
+        if first_identification {
+            write_announce(&*self.os_input, session_name);
+            self.wakeup.notify_all();
+        }
+    }
+
     pub fn note_host_contact(&self) {
-        if !self.enabled {
+        if self.session_name.is_none() {
             return;
         }
         let first_contact = self
@@ -112,5 +105,22 @@ impl NestedReannounce {
         if let Some(thread) = thread {
             let _ = thread.join();
         }
+    }
+}
+
+pub fn write_announce(os_input: &dyn ClientOsApi, session_name: &str) {
+    let announce = NestedSessionMessage::Announce {
+        session_name: session_name.to_owned(),
+        capabilities: vec![
+            NestedSessionCapability::NestedControl,
+            NestedSessionCapability::HintReporting,
+        ],
+    };
+    let mut stdout = os_input.get_stdout_writer();
+    if stdout
+        .write_all(&nested_session::encode_frame(&announce))
+        .is_ok()
+    {
+        let _ = stdout.flush();
     }
 }

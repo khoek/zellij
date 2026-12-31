@@ -28,6 +28,7 @@ fn application_pane_renders_normal_and_alternate_screens_without_session_control
         rows: 30,
     };
     let mut zellij = TestRunner::new(size)
+        .with_config("nested_session_host_check false")
         .with_layout(zellij_utils::data::LayoutInfo::Stringified(
             "layout { pane borderless=true }".to_owned(),
         ))
@@ -77,6 +78,16 @@ fn application_pane_renders_normal_and_alternate_screens_without_session_control
             terminal.wait_for_stdin("Ctrl+J then Enter", |bytes| bytes[before..].ends_with(b"!"));
         assert_eq!(&input[before..], expected);
     }
+
+    terminal.output(b"\x1b[?2004hPaste ready");
+    attachment.wait_until("bracketed paste enabled", |grid| {
+        grid.contains("Paste ready")
+    });
+    let before = terminal.stdin_bytes().len();
+    let paste = b"\x1b[200~pasted text\x1b[201~!";
+    attachment.send_stdin(paste);
+    let input = terminal.wait_for_stdin("paste then key", |bytes| bytes[before..].ends_with(b"!"));
+    assert_eq!(&input[before..], paste);
 
     assert!(!attachment
         .raw_bytes()

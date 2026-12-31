@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
@@ -11,15 +11,16 @@ use crate::panes::{
 };
 use crate::plugins::PluginInstruction;
 use crate::pty::VteBytes;
-use crate::tab::{AdjustedInput, Pane};
+use crate::tab::{AdjustedInput, AdjustedPaste, Pane};
 use crate::ui::{
     loading_indication::LoadingIndication,
+    painting::Paint,
     pane_boundaries_frame::{FrameParams, PaneFrame},
 };
+use crate::vt_parser;
 use crate::ClientId;
 use std::cell::RefCell;
 use std::rc::Rc;
-use vte;
 use zellij_utils::data::PaneContents;
 use zellij_utils::data::{
     BareKey, BorderStyleOverride, KeyModifier, KeyWithModifier, PermissionStatus, PermissionType,
@@ -36,15 +37,6 @@ use zellij_utils::{
     pane_size::PaneGeom,
     shared::make_terminal_title,
 };
-
-macro_rules! style {
-    ($fg:expr) => {
-        ansi_term::Style::new().fg(match $fg {
-            PaletteColor::Rgb((r, g, b)) => ansi_term::Color::RGB(r, g, b),
-            PaletteColor::EightBit(color) => ansi_term::Color::Fixed(color),
-        })
-    };
-}
 
 macro_rules! get_or_create_grid {
     ($self:ident, $client_id:ident) => {{
@@ -72,6 +64,7 @@ macro_rules! get_or_create_grid {
             );
             grid.hide_cursor();
             grid.grapheme_mode = true;
+            grid.ui_components_enabled = true;
             grid
         })
     }};
@@ -95,7 +88,7 @@ pub(crate) struct PluginPane {
     terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
     link_handler: Rc<RefCell<LinkHandler>>,
     character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
-    vte_parsers: HashMap<ClientId, vte::Parser>,
+    vte_parsers: HashMap<ClientId, vt_parser::Parser>,
     grids: HashMap<ClientId, Grid>,
     cursor_visibility: HashMap<ClientId, Option<(usize, usize)>>,
     prev_pane_name: String,
@@ -106,6 +99,7 @@ pub(crate) struct PluginPane {
     pane_frame_color_override: Option<(PaletteColor, Option<String>)>,
     invoked_with: Option<Run>,
     loading_indication: LoadingIndication,
+    loading_only_for: Option<HashSet<ClientId>>,
     requesting_permissions: Option<PluginPermission>,
     debug: bool,
     arrow_fonts: bool,
@@ -175,9 +169,10 @@ impl PluginPane {
             text_being_pasted: None,
             supports_mouse_selection: false,
             mouse_modifiers: BTreeSet::new(),
+            loading_only_for: None,
         };
         for client_id in currently_connected_clients {
-            plugin.handle_plugin_bytes(client_id, initial_loading_message.as_bytes().to_vec());
+            plugin.write_bytes(client_id, initial_loading_message.as_bytes().to_vec());
         }
         plugin
     }
@@ -235,31 +230,10 @@ impl Pane for PluginPane {
         self.set_should_render(true);
     }
     fn handle_plugin_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
-        self.set_client_should_render(client_id, true);
-
-        let mut vte_bytes = bytes;
-        if let Some(plugin_permission) = &self.requesting_permissions {
-            vte_bytes = self
-                .display_request_permission_message(plugin_permission)
-                .into();
+        if let Some(loading_clients) = self.loading_only_for.as_mut() {
+            loading_clients.remove(&client_id);
         }
-
-        let grid = get_or_create_grid!(self, client_id);
-
-        // this is part of the plugin contract, whenever we update the plugin and call its render function, we delete the existing viewport
-        // and scroll, reset the cursor position and make sure all the viewport is rendered
-        grid.delete_viewport_and_scroll();
-        grid.reset_cursor_position();
-        grid.render_full_viewport();
-
-        let vte_parser = self
-            .vte_parsers
-            .entry(client_id)
-            .or_insert_with(|| vte::Parser::new());
-
-        vte_parser.advance(grid, &vte_bytes);
-
-        self.should_render.insert(client_id, true);
+        self.write_bytes(client_id, bytes);
     }
     fn cursor_coordinates(&self, client_id: Option<ClientId>) -> Option<(usize, usize, bool)> {
         let own_content_columns = self.get_content_columns();
@@ -279,6 +253,30 @@ impl Pane for PluginPane {
                 })
         } else {
             None
+        }
+    }
+    fn adjust_paste(
+        &mut self,
+        text: Vec<u8>,
+        client_id: Option<ClientId>,
+    ) -> Option<AdjustedPaste> {
+        let has_selection = client_id
+            .and_then(|c| self.grids.get(&c))
+            .map(|g| g.has_selection())
+            .unwrap_or(false);
+        if has_selection {
+            self.reset_selection(client_id);
+            return None;
+        }
+        if self.requesting_permissions.is_some() {
+            return None;
+        }
+        match String::from_utf8(text) {
+            Ok(text) => Some(AdjustedPaste::PasteToPlugin(text)),
+            Err(e) => {
+                log::error!("Failed to convert pasted bytes as utf8 {:?}", e);
+                None
+            },
         }
     }
     fn adjust_input_to_terminal(
@@ -393,6 +391,9 @@ impl Pane for PluginPane {
     fn show_cursor(&mut self, client_id: ClientId, cursor_position: Option<(usize, usize)>) {
         self.cursor_visibility.insert(client_id, cursor_position);
         self.should_render.insert(client_id, true);
+    }
+    fn is_requesting_permissions(&self) -> bool {
+        self.requesting_permissions.is_some()
     }
     fn request_permissions_from_user(&mut self, permissions: Option<PluginPermission>) {
         self.requesting_permissions = permissions;
@@ -539,6 +540,10 @@ impl Pane for PluginPane {
                 self.pane_name.push_str(c);
             },
         }
+    }
+    fn grid_count(&self) -> usize {
+        // One per client that has seen this pane; entries are never removed.
+        self.grids.len()
     }
     fn pid(&self) -> PaneId {
         PaneId::Plugin(self.pid)
@@ -836,24 +841,30 @@ impl Pane for PluginPane {
             return;
         }
         self.loading_indication.merge(loading_indication);
-        self.handle_plugin_bytes_for_all_clients(
-            self.loading_indication.to_string().as_bytes().to_vec(),
-        );
+        self.write_loading_indication();
     }
     fn start_loading_indication(&mut self, loading_indication: LoadingIndication) {
+        self.loading_only_for = None;
         self.loading_indication.merge(loading_indication);
-        self.handle_plugin_bytes_for_all_clients(
-            self.loading_indication.to_string().as_bytes().to_vec(),
-        );
+        self.write_loading_indication();
+    }
+    fn start_loading_indication_for_client(
+        &mut self,
+        client_id: ClientId,
+        loading_indication: LoadingIndication,
+    ) {
+        self.loading_only_for
+            .get_or_insert_with(HashSet::new)
+            .insert(client_id);
+        self.loading_indication.merge(loading_indication);
+        self.write_loading_indication();
     }
     fn progress_animation_offset(&mut self) {
         if self.loading_indication.ended {
             return;
         }
         self.loading_indication.progress_animation_offset();
-        self.handle_plugin_bytes_for_all_clients(
-            self.loading_indication.to_string().as_bytes().to_vec(),
-        );
+        self.write_loading_indication();
     }
     fn current_title(&self) -> String {
         if self.pane_name.is_empty() {
@@ -1017,14 +1028,51 @@ impl PluginPane {
     fn handle_plugin_bytes_for_all_clients(&mut self, bytes: VteBytes) {
         let client_ids: Vec<ClientId> = self.grids.keys().copied().collect();
         for client_id in client_ids {
-            self.handle_plugin_bytes(client_id, bytes.clone());
+            self.write_bytes(client_id, bytes.clone());
         }
     }
+    fn write_loading_indication(&mut self) {
+        let bytes = self.loading_indication.to_string().as_bytes().to_vec();
+        let client_ids: Vec<ClientId> = match &self.loading_only_for {
+            Some(loading_clients) => loading_clients.iter().copied().collect(),
+            None => self.grids.keys().copied().collect(),
+        };
+        for client_id in client_ids {
+            self.write_bytes(client_id, bytes.clone());
+        }
+    }
+    fn write_bytes(&mut self, client_id: ClientId, bytes: VteBytes) {
+        self.set_client_should_render(client_id, true);
+
+        let mut vte_bytes = bytes;
+        if let Some(plugin_permission) = &self.requesting_permissions {
+            vte_bytes = self
+                .display_request_permission_message(plugin_permission)
+                .into();
+        }
+
+        let grid = get_or_create_grid!(self, client_id);
+
+        grid.delete_viewport_and_scroll();
+        grid.reset_cursor_position();
+        grid.render_full_viewport();
+
+        let vte_parser = self
+            .vte_parsers
+            .entry(client_id)
+            .or_insert_with(|| vt_parser::Parser::new());
+
+        vte_parser.feed(grid, &vte_bytes);
+
+        self.should_render.insert(client_id, true);
+    }
+
     fn display_request_permission_message(&self, plugin_permission: &PluginPermission) -> String {
-        let bold_white = style!(self.style.colors.text_unselected.base).bold();
-        let cyan = style!(self.style.colors.text_unselected.emphasis_1).bold();
-        let orange = style!(self.style.colors.text_unselected.emphasis_0).bold();
-        let green = style!(self.style.colors.text_unselected.emphasis_2).bold();
+        let colors = self.style.colors.text_unselected;
+        let bold_white = Paint::new().fg(colors.base).bold();
+        let cyan = Paint::new().fg(colors.emphasis_1).bold();
+        let orange = Paint::new().fg(colors.emphasis_0).bold();
+        let green = Paint::new().fg(colors.emphasis_2).bold();
 
         let mut messages = String::new();
         let permissions: BTreeSet<PermissionType> =
@@ -1069,5 +1117,166 @@ impl PluginPane {
         }
 
         messages
+    }
+}
+
+#[cfg(test)]
+mod loading_indication_tests {
+    use super::*;
+    use zellij_utils::channels;
+
+    fn plugin_pane(clients: Vec<ClientId>) -> PluginPane {
+        let (sender, _receiver) = channels::unbounded();
+        let mut geom = PaneGeom::default();
+        geom.cols.set_inner(40);
+        geom.rows.set_inner(5);
+        let mut pane = PluginPane::new(
+            1,
+            geom,
+            SenderWithContext::new(sender),
+            "plugin".to_owned(),
+            String::new(),
+            Rc::new(RefCell::new(SixelImageStore::default())),
+            Rc::new(RefCell::new(KittyImageStore::default())),
+            Rc::new(RefCell::new(Palette::default())),
+            Rc::new(RefCell::new(HashMap::new())),
+            Rc::new(RefCell::new(LinkHandler::new())),
+            Rc::new(RefCell::new(None)),
+            clients,
+            Style::default(),
+            None,
+            false,
+            false,
+            false,
+        );
+        pane.set_content_offset(Offset::default());
+        pane
+    }
+
+    fn shown_to(pane: &PluginPane, client_id: ClientId) -> String {
+        format!("{:?}", pane.grids.get(&client_id).unwrap())
+    }
+
+    #[test]
+    fn loading_for_a_new_client_leaves_the_other_clients_content_alone() {
+        let mut pane = plugin_pane(vec![1]);
+        pane.handle_plugin_bytes(1, b"about screen".to_vec());
+        pane.start_loading_indication_for_client(2, LoadingIndication::new("plugin".to_owned()));
+        pane.progress_animation_offset();
+        assert!(shown_to(&pane, 1).contains("about screen"));
+    }
+
+    #[test]
+    fn late_loading_ticks_do_not_wipe_a_client_that_already_rendered() {
+        let mut pane = plugin_pane(vec![1]);
+        pane.handle_plugin_bytes(1, b"about screen".to_vec());
+        pane.start_loading_indication_for_client(2, LoadingIndication::new("plugin".to_owned()));
+        pane.handle_plugin_bytes(2, b"second window".to_vec());
+        pane.progress_animation_offset();
+        assert!(shown_to(&pane, 1).contains("about screen"));
+        assert!(shown_to(&pane, 2).contains("second window"));
+    }
+
+    fn sized_plugin_pane(cols: usize, rows: usize, style: Style) -> PluginPane {
+        let (sender, _receiver) = channels::unbounded();
+        let mut geom = PaneGeom::default();
+        geom.cols.set_inner(cols);
+        geom.rows.set_inner(rows);
+        let mut pane = PluginPane::new(
+            1,
+            geom,
+            SenderWithContext::new(sender),
+            "plugin".to_owned(),
+            String::new(),
+            Rc::new(RefCell::new(SixelImageStore::default())),
+            Rc::new(RefCell::new(KittyImageStore::default())),
+            Rc::new(RefCell::new(Palette::default())),
+            Rc::new(RefCell::new(HashMap::new())),
+            Rc::new(RefCell::new(LinkHandler::new())),
+            Rc::new(RefCell::new(None)),
+            vec![1],
+            style,
+            None,
+            false,
+            false,
+            false,
+        );
+        pane.set_content_offset(Offset::default());
+        pane
+    }
+
+    fn styled_screen_of(pane: &PluginPane) -> String {
+        crate::styled_snapshot::styled_snapshot(pane.grids.get(&1).unwrap())
+    }
+
+    fn eight_bit_style() -> Style {
+        Style {
+            colors: crate::styled_snapshot::eight_bit_styling(Styling::default()),
+            ..Style::default()
+        }
+    }
+
+    fn permission_prompt(cols: usize, rows: usize, style: Style) -> String {
+        let mut pane = sized_plugin_pane(cols, rows, style);
+        pane.handle_plugin_bytes(1, b"plugin content".to_vec());
+        pane.request_permissions_from_user(Some(PluginPermission::new(
+            "my-plugin".to_owned(),
+            vec![
+                PermissionType::RunCommands,
+                PermissionType::ReadApplicationState,
+                PermissionType::ChangeApplicationState,
+            ],
+        )));
+        styled_screen_of(&pane)
+    }
+
+    #[test]
+    fn the_full_permission_prompt_lists_each_permission_in_colour() {
+        insta::assert_snapshot!(permission_prompt(60, 8, Style::default()));
+    }
+
+    #[test]
+    fn the_full_permission_prompt_with_an_eight_bit_theme() {
+        insta::assert_snapshot!(permission_prompt(60, 8, eight_bit_style()));
+    }
+
+    #[test]
+    fn the_short_permission_prompt_fits_on_few_rows() {
+        insta::assert_snapshot!(permission_prompt(120, 3, Style::default()));
+    }
+
+    #[test]
+    fn the_short_permission_prompt_with_an_eight_bit_theme() {
+        insta::assert_snapshot!(permission_prompt(120, 3, eight_bit_style()));
+    }
+
+    #[test]
+    fn a_loading_plugin_shows_its_name_in_colour() {
+        let mut pane = sized_plugin_pane(40, 3, Style::default());
+        let mut indication = LoadingIndication::new("my-plugin".to_owned());
+        indication.show_immediately();
+        pane.start_loading_indication(indication);
+        pane.progress_animation_offset();
+        pane.progress_animation_offset();
+        insta::assert_snapshot!(styled_screen_of(&pane));
+    }
+
+    #[test]
+    fn a_plugin_that_failed_to_load_shows_the_error_in_colour() {
+        let mut pane = sized_plugin_pane(60, 5, eight_bit_style());
+        let mut indication = LoadingIndication::new("my-plugin".to_owned());
+        indication.indicate_loading_error("first line\nsecond line".to_owned());
+        pane.start_loading_indication(indication);
+        insta::assert_snapshot!(styled_screen_of(&pane));
+    }
+
+    #[test]
+    fn loading_for_all_clients_still_reaches_every_client() {
+        let mut pane = plugin_pane(vec![1, 2]);
+        pane.handle_plugin_bytes(1, b"first".to_vec());
+        pane.handle_plugin_bytes(2, b"second".to_vec());
+        pane.start_loading_indication(LoadingIndication::new("plugin".to_owned()));
+        assert!(!shown_to(&pane, 1).contains("first"));
+        assert!(!shown_to(&pane, 2).contains("second"));
     }
 }

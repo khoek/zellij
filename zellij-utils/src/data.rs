@@ -1211,6 +1211,39 @@ impl From<Metadata> for FileMetadata {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextAttribute {
+    DimKeepColor,
+    DefaultColor,
+    SeparatorColor,
+    Select,
+    Player(usize),
+}
+
+impl TextAttribute {
+    pub fn encode(&self) -> String {
+        match self {
+            TextAttribute::DimKeepColor => "dc".to_owned(),
+            TextAttribute::DefaultColor => "df".to_owned(),
+            TextAttribute::SeparatorColor => "sc".to_owned(),
+            TextAttribute::Select => "sl".to_owned(),
+            TextAttribute::Player(player) => format!("p{}", player),
+        }
+    }
+    pub fn decode(encoded: &str) -> Option<TextAttribute> {
+        match encoded {
+            "dc" => Some(TextAttribute::DimKeepColor),
+            "df" => Some(TextAttribute::DefaultColor),
+            "sc" => Some(TextAttribute::SeparatorColor),
+            "sl" => Some(TextAttribute::Select),
+            _ => encoded
+                .strip_prefix('p')
+                .and_then(|player| player.parse::<usize>().ok())
+                .map(TextAttribute::Player),
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyledText {
     pub text: String,
@@ -1366,6 +1399,7 @@ pub enum Event {
     SessionHistoryUpdate(crate::session_history::SessionHistoryInfo),
     DesktopIntegration(String),
     PluginSettingsEntries(Vec<PluginSettingsEntry>),
+    RemoteConnectionsUpdate(crate::remote::RemoteConnections),
     LiveViewStateChanged {
         target: Option<PaneAddress>,
         state: MirrorState,
@@ -1377,6 +1411,10 @@ pub enum Event {
         source_size: Option<crate::pane_size::Size>,
         release_key: String,
     },
+    /// The answer to `request_diagnostics`, sent only to the plugin that asked.
+    Diagnostics(crate::diagnostics::DiagnosticsReport),
+    /// A batch of the plugin API trace. Subscribing turns the trace on.
+    PluginApiTrace(crate::diagnostics::ApiTraceBatch),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1616,10 +1654,11 @@ pub enum ClickedPaneAction {
     ToggleWatch,
     HideBar,
     PasteFromClipboard,
+    ToggleStackListOrientation,
 }
 
 impl ClickedPaneAction {
-    pub const ALL: [ClickedPaneAction; 11] = [
+    pub const ALL: [ClickedPaneAction; 12] = [
         ClickedPaneAction::CloseFocus,
         ClickedPaneAction::ToggleFocusFullscreen,
         ClickedPaneAction::ToggleEmbedOrFloating,
@@ -1631,6 +1670,7 @@ impl ClickedPaneAction {
         ClickedPaneAction::ToggleWatch,
         ClickedPaneAction::HideBar,
         ClickedPaneAction::PasteFromClipboard,
+        ClickedPaneAction::ToggleStackListOrientation,
     ];
     pub fn kdl_name(&self) -> &'static str {
         match self {
@@ -1645,6 +1685,7 @@ impl ClickedPaneAction {
             ClickedPaneAction::ToggleWatch => "WatchPaneByPaneId",
             ClickedPaneAction::HideBar => "HideBarByPaneId",
             ClickedPaneAction::PasteFromClipboard => "PasteFromClipboardByPaneId",
+            ClickedPaneAction::ToggleStackListOrientation => "ToggleStackListOrientationByPaneId",
         }
     }
     pub fn from_kdl_name(name: &str) -> Option<Self> {
@@ -1669,6 +1710,9 @@ impl ClickedPaneAction {
             ClickedPaneAction::ToggleWatch => Action::WatchPaneByPaneId { pane_id },
             ClickedPaneAction::HideBar => Action::HideBarByPaneId { pane_id },
             ClickedPaneAction::PasteFromClipboard => Action::PasteFromClipboardByPaneId { pane_id },
+            ClickedPaneAction::ToggleStackListOrientation => {
+                Action::ToggleStackListOrientationByPaneId { pane_id }
+            },
         }
     }
 }
@@ -1875,6 +1919,8 @@ pub enum Permission {
     RunActionsAsUser,
     WriteToClipboard,
     ReadSessionEnvironmentVariables,
+    ManageRemoteConnections,
+    ReadDiagnostics,
 }
 
 impl PermissionType {
@@ -1908,6 +1954,13 @@ impl PermissionType {
             PermissionType::WriteToClipboard => "Write to clipboard".to_owned(),
             PermissionType::ReadSessionEnvironmentVariables => {
                 "Read environment variables present upon session creation".to_owned()
+            },
+            PermissionType::ManageRemoteConnections => {
+                "Manage remote servers and the machines connected to this one".to_owned()
+            },
+            PermissionType::ReadDiagnostics => {
+                "Read diagnostics about this session: performance, memory, other plugins' activity and errors, in full while redact_diagnostics is off"
+                    .to_owned()
             },
         }
     }
@@ -2441,6 +2494,8 @@ pub struct Styling {
     pub text_selected: StyleDeclaration,
     pub ribbon_unselected: StyleDeclaration,
     pub ribbon_selected: StyleDeclaration,
+    #[serde(default)]
+    pub ribbon_hover: Option<StyleDeclaration>,
     pub table_title: StyleDeclaration,
     pub table_cell_unselected: StyleDeclaration,
     pub table_cell_selected: StyleDeclaration,
@@ -2499,7 +2554,7 @@ pub const DEFAULT_STYLES: Styling = Styling {
         base: PaletteColor::Rgb(default_colors::BACKGROUND),
         background: PaletteColor::Rgb(default_colors::RIBBON),
         emphasis_0: PaletteColor::Rgb(default_colors::WINE),
-        emphasis_1: PaletteColor::Rgb(default_colors::RIBBON_HOVER),
+        emphasis_1: PaletteColor::Rgb(default_colors::PLUM),
         emphasis_2: PaletteColor::Rgb(default_colors::NAVY),
         emphasis_3: PaletteColor::Rgb(default_colors::BELL),
     },
@@ -2511,6 +2566,14 @@ pub const DEFAULT_STYLES: Styling = Styling {
         emphasis_2: PaletteColor::Rgb(default_colors::BACKGROUND),
         emphasis_3: PaletteColor::Rgb(default_colors::BELL),
     },
+    ribbon_hover: Some(StyleDeclaration {
+        base: PaletteColor::Rgb(default_colors::BACKGROUND),
+        background: PaletteColor::Rgb(default_colors::RIBBON_HOVER),
+        emphasis_0: PaletteColor::Rgb(default_colors::WINE),
+        emphasis_1: PaletteColor::Rgb(default_colors::PLUM),
+        emphasis_2: PaletteColor::Rgb(default_colors::NAVY),
+        emphasis_3: PaletteColor::Rgb(default_colors::BELL),
+    }),
     exit_code_success: StyleDeclaration {
         base: PaletteColor::Rgb(default_colors::GREEN),
         background: PaletteColor::Rgb(default_colors::BACKGROUND),
@@ -2611,6 +2674,15 @@ impl Default for Styling {
     }
 }
 
+impl Styling {
+    pub fn ribbon_hover_style(&self) -> StyleDeclaration {
+        self.ribbon_hover.unwrap_or(StyleDeclaration {
+            background: self.ribbon_unselected.emphasis_1,
+            ..self.ribbon_unselected
+        })
+    }
+}
+
 impl From<Styling> for Palette {
     fn from(styling: Styling) -> Self {
         Palette {
@@ -2676,6 +2748,7 @@ impl From<Palette> for Styling {
                 emphasis_3: palette.blue,
                 background: palette.green,
             },
+            ribbon_hover: None,
             exit_code_success: StyleDeclaration {
                 base: palette.green,
                 emphasis_0: palette.cyan,
@@ -2960,6 +3033,8 @@ pub struct SessionInfo {
     pub creation_time: Duration,
     #[serde(default)]
     pub attention_muted: bool,
+    #[serde(default)]
+    pub web_sharing_disabled: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -4118,6 +4193,7 @@ pub enum MirrorClosedReason {
     ConnectionLost,
     ProtocolError,
     ContainsViewer,
+    NotShared,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -4154,7 +4230,6 @@ impl LiveView {
     }
 }
 
-pub const DEFAULT_LIVE_VIEW_RELEASE_KEY: &str = "F9";
 pub const LIVE_VIEW_DOUBLE_PRESS_MS: u64 = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4357,9 +4432,37 @@ pub struct ConnectToSession {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub switch_context: Option<crate::session_history::SwitchContext>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
 }
 
 impl ConnectToSession {
+    pub fn way_back(&self) -> Option<ConnectToSession> {
+        let switch_context = self.switch_context.as_ref()?;
+        let origin = switch_context.from_session.clone()?;
+        let mut history = switch_context.history.clone();
+        let from_session = self.remote_url.as_ref().map(|url| {
+            let entry =
+                crate::session_history::remote_entry(url, self.name.as_deref().unwrap_or_default());
+            history.record_switch(&entry, &origin);
+            entry
+        });
+        Some(ConnectToSession {
+            name: Some(origin),
+            switch_context: Some(crate::session_history::SwitchContext {
+                history,
+                from_session,
+                arrival: Some(crate::session_history::SessionArrival::Back),
+                ..switch_context.clone()
+            }),
+            ..Default::default()
+        })
+    }
+    pub fn remote_session_url(&self) -> Option<String> {
+        self.remote_url.as_ref().map(|server| {
+            crate::remote::session_url(server, self.name.as_deref().unwrap_or_default())
+        })
+    }
     pub fn apply_layout_dir(&mut self, layout_dir: &PathBuf) {
         if let Some(LayoutInfo::File(file_path, _layout_metadata)) = self.layout.as_mut() {
             *file_path = Path::join(layout_dir, &file_path)
@@ -5179,7 +5282,7 @@ pub enum PluginCommand {
     PageScrollUpInPaneId(PaneId),
     PageScrollDownInPaneId(PaneId),
     TogglePaneIdFullscreen(PaneId),
-    TogglePaneEmbedOrEjectForPaneId(PaneId),
+    TogglePaneEmbedOrEjectForPaneId(PaneId, bool),
     CloseTabWithIndex(usize), // usize - tab_index
     BreakPanesToNewTab(Vec<PaneId>, Option<String>, bool), // bool -
     // should_change_focus_to_new_tab,
@@ -5434,6 +5537,8 @@ pub enum PluginCommand {
     ShowBars,
     RegisterSettingsEntry(String),
     UnregisterSettingsEntry,
+    RemoteConnections(crate::remote::RemoteCommand),
+    RequestDiagnostics(crate::diagnostics::DiagnosticsRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -5548,14 +5653,18 @@ setting_keys! {
     SupportKittyKeyboardProtocol => (TopLevel, "support_kitty_keyboard_protocol", true, Flag),
     SupportKittyGraphicsProtocol => (TopLevel, "support_kitty_graphics_protocol", true, Flag),
     GraphemeClusters => (TopLevel, "grapheme_clusters", false, Flag),
+    NestedSessionHostCheck => (TopLevel, "nested_session_host_check", false, Flag),
     MirrorResizesSourcePane => (TopLevel, "mirror_resizes_source_pane", false, Flag),
     LiveViewReleaseKey => (TopLevel, "live_view_release_key", false, Text),
     WebServer => (TopLevel, "web_server", true, Flag),
     WebSharing => (TopLevel, "web_sharing", true, Text),
     StackedResize => (TopLevel, "stacked_resize", false, Flag),
     StackedPaneList => (TopLevel, "stacked_pane_list", false, Flag),
+    StackedPaneListOrientation => (TopLevel, "stacked_pane_list_orientation", false, Text),
     ShowStartupTips => (TopLevel, "show_startup_tips", true, Flag),
     ShowReleaseNotes => (TopLevel, "show_release_notes", true, Flag),
+    ShowSetupScreen => (TopLevel, "show_setup_screen", true, Flag),
+    RedactDiagnostics => (TopLevel, "redact_diagnostics", false, Flag),
     AdvancedMouseActions => (TopLevel, "advanced_mouse_actions", false, Flag),
     MouseScrollResize => (TopLevel, "mouse_scroll_resize", false, Flag),
     ScrollModeSync => (TopLevel, "scroll_mode_sync", false, Flag),
@@ -5606,10 +5715,14 @@ setting_keys! {
     WebClientMacOptionIsMeta => (WebClient, "mac_option_is_meta", true, Flag),
     WebClientBaseUrl => (WebClient, "base_url", true, Text),
     TerminalFont => (Terminal, "font", false, Text),
+    TerminalFontBold => (Terminal, "font_bold", false, Text),
+    TerminalFontItalic => (Terminal, "font_italic", false, Text),
+    TerminalFontBoldItalic => (Terminal, "font_bold_italic", false, Text),
     TerminalFontSize => (Terminal, "font_size", false, Decimal),
     TerminalFontWeight => (Terminal, "font_weight", false, Number),
     TerminalSystemFonts => (Terminal, "system_fonts", false, Flag),
     TerminalLigatures => (Terminal, "ligatures", false, Flag),
+    TerminalBidi => (Terminal, "bidi", false, Text),
     TerminalFontFeatures => (Terminal, "font_features", false, List),
     TerminalCursorStyle => (Terminal, "cursor_style", false, Text),
     TerminalCursorBlink => (Terminal, "cursor_blink", false, Flag),
@@ -5621,6 +5734,8 @@ setting_keys! {
     TerminalOpacity => (Terminal, "opacity", false, Decimal),
     TerminalOpacityMode => (Terminal, "opacity_mode", false, Text),
     TerminalBlur => (Terminal, "blur", false, Flag),
+    TerminalWindowDecorations => (Terminal, "window_decorations", true, Flag),
+    TerminalTitlebarTheme => (Terminal, "titlebar_theme", false, Text),
     TerminalPadding => (Terminal, "padding", false, Decimal),
     TerminalPaddingTop => (Terminal, "padding_top", false, Decimal),
     TerminalPaddingRight => (Terminal, "padding_right", false, Decimal),
@@ -5684,10 +5799,12 @@ setting_keys! {
     AttentionTabMarkers => (Attention, "tab_markers", false, Flag),
     AttentionIdleRule => (Attention, "idle_rule", false, Text),
     AttentionDoneThresholdSecs => (Attention, "done_threshold_secs", false, Number),
+    AttentionTrackCommands => (Attention, "track_commands", false, Flag),
     AttentionIdleActivitySecs => (Attention, "idle_activity_secs", false, Number),
     AttentionIdleSilenceSecs => (Attention, "idle_silence_secs", false, Number),
     AttentionStartupCard => (Attention, "startup_card", false, Text),
     AttentionTrayIcon => (Attention, "tray_icon", false, Flag),
+    AttentionEnabled => (Attention, "enabled", false, Flag),
     AttentionNotificationDetails => (Attention, "notification_details", false, Flag),
     AttentionPopupNeedsYou => (AttentionPopups, "needs_you", false, Flag),
     AttentionPopupFailed => (AttentionPopups, "failed", false, Flag),
@@ -5907,6 +6024,10 @@ pub struct ThemeEntry {
     pub source: ThemeSource,
     pub colours: Vec<String>,
     pub file_path: Option<String>,
+    /// The theme's `terminal_colors`, black to bright_white, each as in `colours` or "" when the
+    /// theme doesn't set it. Empty for a built-in theme, as `colours` is. A theme given back with
+    /// none set keeps the ones it has.
+    pub terminal_colors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -6499,7 +6620,7 @@ mod live_view_release_gesture_tests {
         assert_eq!(LiveViewReleaseGesture::parse("Esc Tab"), None);
         assert_eq!(LiveViewReleaseGesture::parse("not a key"), None);
         assert_eq!(
-            LiveViewReleaseGesture::parse(DEFAULT_LIVE_VIEW_RELEASE_KEY),
+            LiveViewReleaseGesture::parse("F9"),
             Some(LiveViewReleaseGesture {
                 key: KeyWithModifier::new(BareKey::F(9)),
                 double: false,
@@ -6510,10 +6631,7 @@ mod live_view_release_gesture_tests {
     #[test]
     fn the_gesture_is_shown_as_a_key_hint() {
         assert_eq!(LiveViewReleaseGesture::display("Esc Esc"), "<ESC> twice");
-        assert_eq!(
-            LiveViewReleaseGesture::display(DEFAULT_LIVE_VIEW_RELEASE_KEY),
-            "<F9>"
-        );
+        assert_eq!(LiveViewReleaseGesture::display("F9"), "<F9>");
         assert_eq!(
             LiveViewReleaseGesture::display("Ctrl Alt Home"),
             "<Ctrl Alt HOME>"

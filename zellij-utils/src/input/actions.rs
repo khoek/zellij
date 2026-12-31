@@ -272,8 +272,14 @@ pub enum Action {
     /// Toggle between fullscreen focus pane and normal layout.
     ToggleFocusFullscreen,
     ToggleFocusNoUiFullscreen,
-    /// Toggle frames around panes in the UI
+    /// Switch every tab to the next pane frame style: full, then titles, then none
     TogglePaneFrames,
+    /// Switch the focused stack between showing its titles in a column (vertical) and in a row
+    /// (horizontal)
+    ToggleStackListOrientation,
+    ToggleStackListOrientationByPaneId {
+        pane_id: PaneId,
+    },
     SetPaneFrameStyle(PaneFrameStyle),
     /// Toggle between sending text commands to all panes on the current tab and normal mode.
     ToggleActiveSyncTab,
@@ -624,6 +630,12 @@ pub enum Action {
         pane_title: Option<String>,
     },
     ListClients,
+    /// The session's diagnostics report, as text or JSON, for the CLI.
+    DumpDiagnostics {
+        /// Empty means every section.
+        sections: Vec<crate::diagnostics::DiagnosticsSection>,
+        output_json: bool,
+    },
     ListPanes {
         show_tab: bool,
         show_command: bool,
@@ -1302,6 +1314,16 @@ impl Action {
                 None => Ok(vec![Action::ToggleFocusNoUiFullscreen]),
             },
             CliAction::TogglePaneFrames => Ok(vec![Action::TogglePaneFrames]),
+            CliAction::ToggleStackListOrientation { pane_id } => match pane_id {
+                Some(pane_id_str) => {
+                    let pane_id = PaneId::from_str(&pane_id_str)
+                        .map_err(|_| format!(
+                            "Malformed pane id: {pane_id_str}, expecting either a bare integer (eg. 1), a terminal pane id (eg. terminal_1) or a plugin pane id (eg. plugin_1)"
+                        ))?;
+                    Ok(vec![Action::ToggleStackListOrientationByPaneId { pane_id }])
+                },
+                None => Ok(vec![Action::ToggleStackListOrientation]),
+            },
             CliAction::SetPaneFrameStyle { style } => Ok(vec![Action::SetPaneFrameStyle(style)]),
             CliAction::ToggleBars { bars } => Ok(vec![Action::ToggleBars { bars }]),
             CliAction::HideBars { bars } => Ok(vec![Action::HideBars { bars }]),
@@ -1360,6 +1382,10 @@ impl Action {
                 // cwd should only be specified in a plugin alias if it was explicitly given to us,
                 // otherwise the current_dir might override a cwd defined in the alias itself
                 let alias_cwd = cwd.clone().map(|cwd| current_dir.join(cwd));
+                // Without a command, the pane runs the default shell. An explicit --cwd has
+                // to travel with it; otherwise the server uses the focused pane's folder.
+                let default_shell_in_cwd =
+                    alias_cwd.clone().map(RunCommandAction::default_shell_in);
                 let cwd = cwd
                     .map(|cwd| current_dir.join(cwd))
                     .or_else(|| Some(current_dir.clone()));
@@ -1396,7 +1422,7 @@ impl Action {
                             ..Default::default()
                         })
                     } else {
-                        None
+                        default_shell_in_cwd
                     };
 
                     let placement = if floating {
@@ -1559,7 +1585,7 @@ impl Action {
                 } else {
                     if floating {
                         Ok(vec![Action::NewFloatingPane {
-                            command: None,
+                            command: default_shell_in_cwd,
                             pane_name: name,
                             coordinates: FloatingPaneCoordinates::merge_border_style(
                                 FloatingPaneCoordinates::new(
@@ -1573,7 +1599,7 @@ impl Action {
                         }])
                     } else if in_place {
                         Ok(vec![Action::NewInPlacePane {
-                            command: None,
+                            command: default_shell_in_cwd,
                             pane_name: name,
                             near_current_pane,
                             no_focus,
@@ -1583,7 +1609,7 @@ impl Action {
                         }])
                     } else if stacked {
                         Ok(vec![Action::NewStackedPane {
-                            command: None,
+                            command: default_shell_in_cwd,
                             pane_name: name,
                             near_current_pane,
                             no_focus,
@@ -1592,7 +1618,7 @@ impl Action {
                     } else {
                         Ok(vec![Action::NewTiledPane {
                             direction,
-                            command: None,
+                            command: default_shell_in_cwd,
                             pane_name: name,
                             near_current_pane,
                             no_focus,
@@ -2181,7 +2207,7 @@ impl Action {
             } => {
                 let current_dir = get_current_dir();
                 let run_plugin_or_alias = RunPluginOrAlias::from_url(
-                    &url.as_str(),
+                    &url,
                     &configuration.map(|c| c.inner().clone()),
                     None,
                     Some(current_dir.clone()),
@@ -2242,6 +2268,10 @@ impl Action {
                 }])
             },
             CliAction::ListClients => Ok(vec![Action::ListClients]),
+            CliAction::DumpDiagnostics { sections, json } => Ok(vec![Action::DumpDiagnostics {
+                sections,
+                output_json: json,
+            }]),
             CliAction::ListPanes {
                 tab,
                 command,
@@ -2458,6 +2488,8 @@ impl Action {
                         let (fg, bg) = if reset {
                             (None, None)
                         } else {
+                            check_pane_color("--fg", fg.as_deref())?;
+                            check_pane_color("--bg", bg.as_deref())?;
                             (fg, bg)
                         };
                         Ok(vec![Action::SetPaneColor {
@@ -2721,6 +2753,24 @@ fn suggest_key_fix(key_str: &str) -> String {
     "  Hint: Use format like \"Ctrl a\", \"Alt Shift F1\", or \"Enter\"".to_string()
 }
 
+fn check_pane_color(flag: &str, color: Option<&str>) -> Result<(), String> {
+    let Some(color) = color else {
+        return Ok(());
+    };
+    if crate::shared::xparse_rgb(color.as_bytes()).is_some() {
+        return Ok(());
+    }
+    let mut error = format!(
+        "Invalid {} color \"{}\": expected \"#rrggbb\" or \"rgb:rr/gg/bb\"",
+        flag, color
+    );
+    let with_hash = format!("#{}", color);
+    if crate::shared::xparse_rgb(with_hash.as_bytes()).is_some() {
+        error.push_str(&format!("\n  Hint: Did you mean \"{}\"?", with_hash));
+    }
+    Err(error)
+}
+
 impl From<OnForceClose> for Action {
     fn from(ofc: OnForceClose) -> Action {
         match ofc {
@@ -2981,6 +3031,59 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("Malformed pane id"));
+    }
+
+    #[test]
+    fn send_keys_with_shift_uppercases_a_letter_outside_a_to_z() {
+        let cli_action = CliAction::SendKeys {
+            keys: vec!["Shift é".to_string()],
+            pane_id: Some("terminal_1".to_string()),
+        };
+        let actions =
+            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None).unwrap();
+        match &actions[..] {
+            [Action::WriteToPaneId { bytes, .. }] => assert_eq!(bytes, "É".as_bytes()),
+            _ => panic!("Expected one WriteToPaneId action, got {:?}", actions),
+        }
+    }
+
+    fn set_pane_color(
+        fg: Option<&str>,
+        bg: Option<&str>,
+        reset: bool,
+    ) -> Result<Vec<Action>, String> {
+        let cli_action = CliAction::SetPaneColor {
+            pane_id: Some("terminal_1".to_string()),
+            fg: fg.map(String::from),
+            bg: bg.map(String::from),
+            reset,
+        };
+        Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None)
+    }
+
+    #[test]
+    fn set_pane_color_accepts_the_colors_a_pane_can_use() {
+        assert_eq!(
+            set_pane_color(Some("#00e000"), Some("rgb:00/1a/3a"), false).unwrap(),
+            vec![Action::SetPaneColor {
+                pane_id: PaneId::Terminal(1),
+                fg: Some("#00e000".to_string()),
+                bg: Some("rgb:00/1a/3a".to_string()),
+            }]
+        );
+        assert!(set_pane_color(None, None, true).is_ok());
+    }
+
+    #[test]
+    fn set_pane_color_rejects_a_color_a_pane_cannot_use() {
+        assert_eq!(
+            set_pane_color(None, Some("335577"), false).unwrap_err(),
+            "Invalid --bg color \"335577\": expected \"#rrggbb\" or \"rgb:rr/gg/bb\"\n  Hint: Did you mean \"#335577\"?"
+        );
+        assert_eq!(
+            set_pane_color(Some("red"), None, false).unwrap_err(),
+            "Invalid --fg color \"red\": expected \"#rrggbb\" or \"rgb:rr/gg/bb\""
+        );
     }
 
     // =============================================
@@ -4254,6 +4357,48 @@ mod tests {
                 );
             },
             other => panic!("Expected NewTiledPane action, got {:?}", other),
+        }
+    }
+
+    // The command of the new pane action that `zellij action new-pane` sends, run from /tmp.
+    fn new_pane_command(
+        cwd: Option<&str>,
+        floating: bool,
+        blocking: bool,
+    ) -> Option<RunCommandAction> {
+        let mut cli_action = new_pane_cli_action(floating, None);
+        if let CliAction::NewPane {
+            cwd: cli_cwd,
+            blocking: cli_blocking,
+            ..
+        } = &mut cli_action
+        {
+            *cli_cwd = cwd.map(PathBuf::from);
+            *cli_blocking = blocking;
+        }
+        let actions =
+            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None).unwrap();
+        match actions.into_iter().next() {
+            Some(Action::NewTiledPane { command, .. })
+            | Some(Action::NewFloatingPane { command, .. })
+            | Some(Action::NewBlockingPane { command, .. }) => command,
+            other => panic!("Expected a new pane action, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn new_pane_with_a_cwd_and_no_command_asks_for_the_default_shell_there() {
+        for (floating, blocking) in [(false, false), (true, false), (false, true)] {
+            let command = new_pane_command(Some("project"), floating, blocking).unwrap();
+            assert!(command.requests_default_shell());
+            assert_eq!(command.cwd, Some(PathBuf::from("/tmp").join("project")));
+        }
+    }
+
+    #[test]
+    fn new_pane_without_a_cwd_or_command_leaves_the_folder_to_the_server() {
+        for (floating, blocking) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(new_pane_command(None, floating, blocking), None);
         }
     }
 

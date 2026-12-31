@@ -122,6 +122,45 @@ fn send_sigint_to_process() {
     std::thread::sleep(std::time::Duration::from_millis(100));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_command_that_exits_reports_its_exit_code_and_keeps_the_default_sigterm_action() {
+    use crate::panes::PaneId;
+    use zellij_utils::input::command::TerminalAction;
+
+    let server = make_server();
+    let cmd = RunCommand {
+        command: PathBuf::from("sh"),
+        args: vec!["-c".to_string(), "exit 3".to_string()],
+        ..Default::default()
+    };
+    let (exit_status_sender, exit_status_receiver) = std::sync::mpsc::channel();
+    let quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send> =
+        Box::new(move |_, exit_status, _| {
+            let _ = exit_status_sender.send(exit_status);
+        });
+    let _terminal = server
+        .spawn_terminal(
+            TerminalAction::RunCommand(cmd),
+            quit_cb,
+            None,
+            &Default::default(),
+        )
+        .expect("spawn_terminal should succeed");
+    let exit_status = exit_status_receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the command should exit");
+    assert_eq!(exit_status, Some(3));
+
+    let mut sigterm_action: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut sigterm_action) };
+    assert_eq!(
+        sigterm_action.sa_sigaction,
+        libc::SIG_DFL,
+        "SIGTERM should keep its default action of terminating the server"
+    );
+}
+
 #[test]
 fn spawn_and_read_output() {
     use crate::panes::PaneId;
@@ -345,6 +384,21 @@ fn client_buffer_refuses_messages_when_limit_is_reached() {
 }
 
 #[test]
+fn the_backlog_counts_messages_not_yet_written_to_the_client() {
+    let (buffer, receiver) = client_buffer(CLIENT_BUFFER_LIMIT);
+    let msg = || ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    };
+    assert_eq!(buffer.backlog(), 0);
+    for _ in 0..3 {
+        buffer.try_send(msg()).unwrap();
+    }
+    assert_eq!(buffer.backlog(), 3);
+    assert!(receiver.recv().is_some());
+    assert_eq!(buffer.backlog(), 2);
+}
+
+#[test]
 fn client_buffer_reports_disconnect_when_receiver_is_gone() {
     let (buffer, receiver) = client_buffer(CLIENT_BUFFER_LIMIT);
     drop(receiver);
@@ -408,4 +462,27 @@ fn the_pane_environment_is_added_to_and_removed_from_the_child_environment() {
     });
     assert!(output.contains(expected), "got: '{}'", output);
     assert!(std::env::var("ZELLIJ_PANE_ENV_TEST").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_resurrect_hook_keeps_the_quotes_in_its_command() {
+    let output = run_command_hook("vim foo.txt", r#"echo "%RESURRECT_COMMAND%""#).unwrap();
+    assert_eq!(output, r#""vim foo.txt""#);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_resurrect_hook_runs_only_for_the_commands_in_panes() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("hook-runs.log");
+    let hook = format!(r#"echo x>>"{}" & echo %RESURRECT_COMMAND%"#, log.display());
+    // This test process stands in for a pane's shell, and the child for its command.
+    let mut child = stdin_reader_cmd().spawn().unwrap();
+    let cmds = make_server().get_foreground_cmds(&[(1, std::process::id())], &Some(hook));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(cmds.contains_key(&1), "{:?}", cmds);
+    let runs = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(runs.lines().count(), 1, "{}", runs);
 }

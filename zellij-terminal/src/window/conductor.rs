@@ -8,7 +8,7 @@ use zellij_utils::input::actions::Action;
 use zellij_utils::session_history::SessionHistory;
 
 use super::Handover;
-use crate::app::route::{pane_focus, route, AttachedWindow, Route};
+use crate::app::policy::route::{pane_focus, route, AttachedWindow, Route};
 use crate::app::{panel_toggle, Intent, PanelToggle};
 
 pub(crate) const POPUP_REOPEN_GUARD: Duration = Duration::from_millis(400);
@@ -126,6 +126,7 @@ pub(crate) struct Conductor {
     clock: u64,
     next_key: u64,
     pending_windows: BTreeSet<u64>,
+    pending_configured: BTreeMap<u64, String>,
     panel: Option<ShownPanel>,
     panel_pending: Option<PendingPanel>,
     lost_focus_at: Option<Instant>,
@@ -142,6 +143,7 @@ impl Conductor {
             clock: 0,
             next_key: 1,
             pending_windows: BTreeSet::new(),
+            pending_configured: BTreeMap::new(),
             panel: None,
             panel_pending: None,
             lost_focus_at: None,
@@ -199,6 +201,7 @@ impl Conductor {
             Input::Intents(intents) => self.intents(intents, now, facts, &mut effects),
             Input::OpenAbandoned { ticket } => {
                 self.pending_windows.remove(&ticket);
+                self.pending_configured.remove(&ticket);
                 if self.panel_pending.map(|p| p.ticket) == Some(ticket) {
                     self.panel_pending = None;
                 }
@@ -329,27 +332,24 @@ impl Conductor {
                     session,
                     pane,
                     token,
-                } => match route(&session, pane, &self.attached(facts)) {
-                    Route::Raise { window, pane } => {
-                        effects.push(Effect::RaiseWindow {
-                            key: window,
-                            pane,
-                            tab: None,
-                            history: None,
-                            token,
-                            requester: None,
-                        });
-                        self.note_focus(window);
-                    },
-                    Route::Open { session, pane } => self.open(
-                        OpenWindowRequest {
-                            session: Some(session),
-                            pane_id: pane_focus(pane),
-                            ..Default::default()
-                        },
-                        token,
-                        effects,
-                    ),
+                } => self.route_to(
+                    &session,
+                    pane,
+                    token,
+                    OpenWindowRequest::default(),
+                    facts,
+                    effects,
+                ),
+                Intent::RouteRequest { request, token } => {
+                    let session = request.session.clone().unwrap_or_default();
+                    let pane = request.pane_id.map(|(id, plugin)| {
+                        if plugin {
+                            PaneId::Plugin(id)
+                        } else {
+                            PaneId::Terminal(id)
+                        }
+                    });
+                    self.route_to(&session, pane, token, request, facts, effects)
                 },
                 Intent::Popup { view, at, token } => {
                     self.toggle_panel(view, at, token, now, effects)
@@ -381,17 +381,65 @@ impl Conductor {
         }
     }
 
+    fn route_to(
+        &mut self,
+        session: &str,
+        pane: Option<PaneId>,
+        token: Option<String>,
+        opening: OpenWindowRequest,
+        facts: &dyn Facts,
+        effects: &mut Vec<Effect>,
+    ) {
+        match route(session, pane, &self.attached(facts)) {
+            Route::Raise { window, pane } => {
+                effects.push(Effect::RaiseWindow {
+                    key: window,
+                    pane,
+                    tab: None,
+                    history: None,
+                    token,
+                    requester: None,
+                });
+                self.note_focus(window);
+            },
+            Route::Open { session, pane } => self.open(
+                OpenWindowRequest {
+                    session: Some(session),
+                    pane_id: pane_focus(pane),
+                    ..opening
+                },
+                token,
+                effects,
+            ),
+        }
+    }
+
     fn open(
         &mut self,
         request: OpenWindowRequest,
         token: Option<String>,
         effects: &mut Vec<Effect>,
     ) {
+        let configured = request
+            .configured_attach
+            .and_then(|_| request.session.clone());
+        if let Some(session) = &configured {
+            if self
+                .pending_configured
+                .values()
+                .any(|opening| opening == session)
+            {
+                return;
+            }
+        }
         let ticket = self.take_key();
         if !self.hosted {
             return;
         }
         self.pending_windows.insert(ticket);
+        if let Some(session) = configured {
+            self.pending_configured.insert(ticket, session);
+        }
         effects.push(Effect::OpenWindow {
             ticket,
             request,
@@ -417,6 +465,7 @@ impl Conductor {
             }
             return;
         }
+        self.pending_configured.remove(&ticket);
         if !self.pending_windows.remove(&ticket) {
             effects.push(Effect::Discard { ticket });
             return;
@@ -566,6 +615,9 @@ impl Conductor {
     }
 
     fn quit(&mut self, stop_sessions: bool, facts: &dyn Facts, effects: &mut Vec<Effect>) {
+        if self.quitting {
+            return;
+        }
         self.close_panel(effects);
         let mut stop = if self.hosted && stop_sessions {
             facts.live_sessions()
@@ -1066,6 +1118,38 @@ mod tests {
     }
 
     #[test]
+    fn a_second_quit_request_while_quitting_does_nothing() {
+        let mut rig = Rig::hosted();
+        rig.world.live = vec!["a".to_owned()];
+        assert_eq!(
+            rig.intent(0, Intent::QuitApp),
+            vec![Effect::Quit {
+                stop: vec![APP_PANEL_SESSION.to_owned()]
+            }]
+        );
+        assert_eq!(
+            rig.feed(Input::QuitRequested {
+                stop_sessions: false
+            }),
+            vec![],
+            "winit asks again on its way out after the first quit"
+        );
+        let mut rig = Rig::single();
+        assert_eq!(
+            rig.feed(Input::QuitRequested {
+                stop_sessions: false
+            }),
+            vec![Effect::Quit { stop: vec![] }]
+        );
+        assert_eq!(
+            rig.feed(Input::QuitRequested {
+                stop_sessions: false
+            }),
+            vec![]
+        );
+    }
+
+    #[test]
     fn a_routed_click_raises_the_most_recently_focused_window_on_the_session() {
         let mut rig = Rig::hosted();
         let first = rig.window_on("api");
@@ -1127,6 +1211,139 @@ mod tests {
                 token: Some("t".to_owned())
             }]
         );
+    }
+
+    #[test]
+    fn a_routed_request_without_a_window_on_the_session_opens_it_as_it_was_asked() {
+        let mut rig = Rig::hosted();
+        rig.window_on("docs");
+        let request = OpenWindowRequest {
+            session: Some("api".to_owned()),
+            cwd: Some(std::path::PathBuf::from("/srv/api")),
+            rows: Some(30),
+            env: std::collections::BTreeMap::from([("PROJECT".to_owned(), "api".to_owned())]),
+            ..Default::default()
+        };
+        let effects = rig.intent(
+            0,
+            Intent::RouteRequest {
+                request: request.clone(),
+                token: None,
+            },
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::OpenWindow {
+                ticket: 2,
+                request,
+                token: None
+            }]
+        );
+    }
+
+    #[test]
+    fn two_quick_requests_naming_the_same_session_each_open_a_window_with_their_own_token() {
+        let mut rig = Rig::hosted();
+        let request = OpenWindowRequest {
+            session: Some("api".to_owned()),
+            ..Default::default()
+        };
+        let first = rig.intent(
+            0,
+            Intent::RouteRequest {
+                request: request.clone(),
+                token: Some("one".to_owned()),
+            },
+        );
+        let second = rig.intent(
+            0,
+            Intent::RouteRequest {
+                request: request.clone(),
+                token: Some("two".to_owned()),
+            },
+        );
+        assert_eq!(
+            first,
+            vec![Effect::OpenWindow {
+                ticket: 1,
+                request: request.clone(),
+                token: Some("one".to_owned())
+            }]
+        );
+        assert_eq!(
+            second,
+            vec![Effect::OpenWindow {
+                ticket: 2,
+                request,
+                token: Some("two".to_owned())
+            }]
+        );
+    }
+
+    fn configured(session: &str) -> OpenWindowRequest {
+        OpenWindowRequest {
+            session: Some(session.to_owned()),
+            create: true,
+            configured_attach: Some(false),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_configured_request_raises_a_window_already_on_its_session() {
+        let mut rig = Rig::hosted();
+        let window = rig.window_on("main");
+        assert_eq!(
+            rig.intent(
+                0,
+                Intent::RouteRequest {
+                    request: configured("main"),
+                    token: Some("t".to_owned()),
+                }
+            ),
+            vec![Effect::RaiseWindow {
+                key: window,
+                pane: None,
+                tab: None,
+                history: None,
+                token: Some("t".to_owned()),
+                requester: None
+            }]
+        );
+    }
+
+    #[test]
+    fn a_configured_request_opens_one_window_while_it_connects_and_another_after() {
+        let mut rig = Rig::hosted();
+        let route = |token: &str| Intent::RouteRequest {
+            request: configured("main"),
+            token: Some(token.to_owned()),
+        };
+        let first = rig.intent(0, route("one"));
+        assert_eq!(
+            first,
+            vec![Effect::OpenWindow {
+                ticket: 1,
+                request: configured("main"),
+                token: Some("one".to_owned())
+            }]
+        );
+        assert!(rig.intent(0, route("two")).is_empty());
+        let other = rig.intent(
+            0,
+            Intent::RouteRequest {
+                request: configured("other"),
+                token: None,
+            },
+        );
+        assert_eq!(opened_window(&other), 2);
+        rig.feed(Input::Connected {
+            ticket: 1,
+            error: Some("gone".to_owned()),
+        });
+        assert_eq!(opened_window(&rig.intent(0, route("three"))), 3);
+        rig.feed(Input::OpenAbandoned { ticket: 3 });
+        assert_eq!(opened_window(&rig.intent(0, route("four"))), 4);
     }
 
     #[test]

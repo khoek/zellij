@@ -55,14 +55,20 @@ fn every_option_set() -> Options {
         support_kitty_keyboard_protocol: Some(false),
         support_kitty_graphics_protocol: Some(false),
         grapheme_clusters: Some(false),
+        nested_session_host_check: Some(false),
         mirror_resizes_source_pane: Some(false),
         live_view_release_key: Some("Ctrl Alt End".to_owned()),
         web_server: Some(true),
         web_sharing: Some(WebSharing::Disabled),
         stacked_resize: Some(false),
         stacked_pane_list: Some(false),
+        stacked_pane_list_orientation: Some(
+            crate::input::options::StackListOrientation::Horizontal,
+        ),
         show_startup_tips: Some(false),
+        redact_diagnostics: Some(false),
         show_release_notes: Some(false),
+        show_setup_screen: Some(false),
         advanced_mouse_actions: Some(false),
         mouse_scroll_resize: Some(false),
         scroll_mode_sync: Some(false),
@@ -146,10 +152,14 @@ context_menu {
 
 const EVERY_WINDOW_SETTING_SET: &str = "terminal {
     font \"Iosevka Term\"
+    font_bold \"Iosevka Term Bold\"
+    font_italic \"Iosevka Term Italic\"
+    font_bold_italic \"Iosevka Term Bold Italic\"
     font_size 13.5
     font_weight 500
     system_fonts false
     ligatures false
+    bidi \"auto\"
     font_features \"calt\" \"ss01\"
     cursor_style \"bar\"
     cursor_blink false
@@ -161,6 +171,8 @@ const EVERY_WINDOW_SETTING_SET: &str = "terminal {
     opacity 0.9
     opacity_mode \"everything\"
     blur true
+    window_decorations false
+    titlebar_theme \"dark\"
     padding 4
     padding_top 2.5
     padding_right 3
@@ -263,10 +275,12 @@ pub(crate) fn every_setting_set() -> Config {
             tab_markers: Some(false),
             idle_rule: Some(crate::input::attention::IdleRuleScope::Watched),
             done_threshold_secs: Some(30),
+            track_commands: Some(false),
             idle_activity_secs: Some(20),
             idle_silence_secs: Some(5),
             startup_card: Some(crate::input::attention::StartupCard::Never),
             tray_icon: Some(false),
+            enabled: Some(false),
             desktop_notifications: crate::input::attention::StatusMap {
                 needs_you: Some(true),
                 failed: Some(false),
@@ -555,6 +569,7 @@ fn a_window_setting_applied_live_changes_only_that_setting() {
         (SettingKey::TerminalFontFeatures, "liga, zero"),
         (SettingKey::TerminalColorBlue, "#123456"),
         (SettingKey::TerminalCursorStyle, "underline"),
+        (SettingKey::TerminalBidi, "off"),
     ] {
         let changed = Config::from_kdl(&key.kdl_snippet(value), Some(base.clone())).unwrap();
         assert_eq!(differing_settings(&base, &changed), vec![key]);

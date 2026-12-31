@@ -6,8 +6,8 @@ use std::ops::{Index, IndexMut};
 use std::rc::Rc;
 use unicode_width::UnicodeWidthChar;
 
+use crate::vt_parser::ParameterGroups;
 use unicode_width::UnicodeWidthStr;
-use vte::ParamsIter;
 use zellij_utils::data::StyleDeclaration;
 use zellij_utils::data::{PaletteColor, Style};
 use zellij_utils::input::command::RunCommand;
@@ -114,6 +114,28 @@ pub enum NamedColor {
 }
 
 impl NamedColor {
+    /// The palette index this color draws from (`\e[31m` is index 1).
+    pub fn palette_index(self) -> u8 {
+        match self {
+            NamedColor::Black => 0,
+            NamedColor::Red => 1,
+            NamedColor::Green => 2,
+            NamedColor::Yellow => 3,
+            NamedColor::Blue => 4,
+            NamedColor::Magenta => 5,
+            NamedColor::Cyan => 6,
+            NamedColor::White => 7,
+            NamedColor::BrightBlack => 8,
+            NamedColor::BrightRed => 9,
+            NamedColor::BrightGreen => 10,
+            NamedColor::BrightYellow => 11,
+            NamedColor::BrightBlue => 12,
+            NamedColor::BrightMagenta => 13,
+            NamedColor::BrightCyan => 14,
+            NamedColor::BrightWhite => 15,
+        }
+    }
+
     fn to_foreground_ansi_code(self) -> String {
         let v = match self {
             NamedColor::Black => 30,
@@ -238,34 +260,194 @@ impl RcCharacterStyles {
     }
 }
 
-const STYLE_CACHE_CAPACITY: usize = 64;
+const SHARED_STYLE_SLOTS: usize = 512;
 
 #[derive(Debug, Default, Clone)]
 pub struct StyleCache {
-    recent: Vec<Rc<CharacterStyles>>,
+    shared: Vec<Option<(u64, Rc<CharacterStyles>)>>,
+    sgr_memo: Vec<Option<SgrMemo>>,
+}
+
+const SGR_MEMO_SLOTS: usize = 64;
+const SGR_KEY_LEN: usize = 24;
+const SGR_BYTES_KEY_LEN: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SgrKey {
+    Groups { len: u8, values: [u16; SGR_KEY_LEN] },
+    Bytes { len: u8, words: [u64; 2] },
+}
+
+impl SgrKey {
+    fn of(params: &crate::vt_parser::Parameters) -> Option<Self> {
+        let mut values = [0; SGR_KEY_LEN];
+        let mut at = 0;
+        for param in params.iter() {
+            if at + 1 + param.len() > SGR_KEY_LEN {
+                return None;
+            }
+            values[at] = param.len() as u16;
+            values[at + 1..at + 1 + param.len()].copy_from_slice(param);
+            at += 1 + param.len();
+        }
+        Some(SgrKey::Groups {
+            len: at as u8,
+            values,
+        })
+    }
+
+    #[inline]
+    fn of_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > SGR_BYTES_KEY_LEN {
+            return None;
+        }
+        let mut padded = [0u8; SGR_BYTES_KEY_LEN];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        let (low, high) = padded.split_at(8);
+        Some(SgrKey::Bytes {
+            len: bytes.len() as u8,
+            words: [
+                u64::from_le_bytes(low.try_into().unwrap_or([0; 8])),
+                u64::from_le_bytes(high.try_into().unwrap_or([0; 8])),
+            ],
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SgrMemo {
+    input: RcCharacterStyles,
+    key: SgrKey,
+    output: RcCharacterStyles,
+}
+
+fn styles_address(styles: &RcCharacterStyles) -> usize {
+    match styles {
+        RcCharacterStyles::Reset => 0,
+        RcCharacterStyles::Rc(rc) => Rc::as_ptr(rc) as usize,
+    }
+}
+
+fn sgr_slot(styles: &RcCharacterStyles, key: &SgrKey) -> usize {
+    let mut hash = (styles_address(styles) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    match key {
+        SgrKey::Groups { len, values } => {
+            for value in &values[..*len as usize] {
+                hash = (hash ^ *value as u64).wrapping_mul(0x100_0000_01B3);
+            }
+        },
+        SgrKey::Bytes { len, words } => {
+            hash ^= words[0].wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ words[1].rotate_left(29)
+                ^ *len as u64;
+        },
+    }
+    (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % SGR_MEMO_SLOTS
+}
+
+fn code_key(code: Option<AnsiCode>) -> u64 {
+    match code {
+        None => 0,
+        Some(AnsiCode::On) => 1,
+        Some(AnsiCode::Reset) => 2,
+        Some(AnsiCode::NamedColor(color)) => 3 | (color as u64) << 8,
+        Some(AnsiCode::RgbCode((r, g, b))) => {
+            4 | (r as u64) << 8 | (g as u64) << 16 | (b as u64) << 24
+        },
+        Some(AnsiCode::ColorIndex(index)) => 5 | (index as u64) << 8,
+        Some(AnsiCode::Underline(None)) => 6,
+        Some(AnsiCode::Underline(Some(style))) => 7 | (style as u64) << 8,
+    }
+}
+
+fn style_fingerprint(styles: &CharacterStyles) -> u64 {
+    code_key(styles.foreground)
+        ^ code_key(styles.background).rotate_left(32)
+        ^ code_key(styles.bold).rotate_left(5)
+        ^ code_key(styles.underline).rotate_left(13)
 }
 
 impl StyleCache {
+    pub fn apply_sgr(
+        &mut self,
+        styles: &mut RcCharacterStyles,
+        params: &crate::vt_parser::Parameters,
+    ) {
+        let Some(key) = SgrKey::of(params) else {
+            styles.update_shared(self, |s| s.add_style_from_ansi_params(&mut params.iter()));
+            return;
+        };
+        self.apply_sgr_memoized(styles, key, || *params);
+    }
+
+    pub fn apply_sgr_bytes(&mut self, styles: &mut RcCharacterStyles, parameter_bytes: &[u8]) {
+        let Some(key) = SgrKey::of_bytes(parameter_bytes) else {
+            let params = crate::vt_parser::Parameters::from_parameter_bytes(parameter_bytes);
+            return self.apply_sgr(styles, &params);
+        };
+        self.apply_sgr_memoized(styles, key, || {
+            crate::vt_parser::Parameters::from_parameter_bytes(parameter_bytes)
+        });
+    }
+
+    #[inline]
+    fn apply_sgr_memoized(
+        &mut self,
+        styles: &mut RcCharacterStyles,
+        key: SgrKey,
+        params: impl FnOnce() -> crate::vt_parser::Parameters,
+    ) {
+        let slot = sgr_slot(styles, &key);
+        if let Some(Some(memo)) = self.sgr_memo.get(slot) {
+            if memo.key == key && memo.input.ptr_eq(styles) {
+                *styles = memo.output.clone();
+                return;
+            }
+        }
+        let input = styles.clone();
+        let params = params();
+        styles.update_shared(self, |s| s.add_style_from_ansi_params(&mut params.iter()));
+        if self.sgr_memo.is_empty() {
+            self.sgr_memo = vec![None; SGR_MEMO_SLOTS];
+        }
+        self.sgr_memo[slot] = Some(SgrMemo {
+            input,
+            key,
+            output: styles.clone(),
+        });
+    }
+
     pub fn share(&mut self, styles: CharacterStyles) -> RcCharacterStyles {
         if styles == RESET_STYLES {
             return RcCharacterStyles::Reset;
         }
-        if let Some(existing) = self
-            .recent
-            .iter()
-            .find(|existing| styles.is_identical_to(existing))
-        {
-            return RcCharacterStyles::Rc(existing.clone());
-        }
-        if self.recent.len() >= STYLE_CACHE_CAPACITY {
-            self.recent
-                .retain(|existing| Rc::strong_count(existing) > 1);
-            if self.recent.len() >= STYLE_CACHE_CAPACITY {
-                self.recent.remove(0);
+        let fingerprint = style_fingerprint(&styles);
+        let first = (fingerprint.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize
+            % SHARED_STYLE_SLOTS
+            & !1;
+        for slot in [first, first + 1] {
+            if let Some(Some((key, existing))) = self.shared.get(slot) {
+                if *key == fingerprint && styles.is_identical_to(existing) {
+                    return RcCharacterStyles::Rc(existing.clone());
+                }
             }
         }
+        if self.shared.is_empty() {
+            self.shared = vec![None; SHARED_STYLE_SLOTS];
+        }
+        let in_use = |entry: &Option<(u64, Rc<CharacterStyles>)>| match entry {
+            Some((_, existing)) => Rc::strong_count(existing) > 1,
+            None => false,
+        };
+        let slot = if !in_use(&self.shared[first]) {
+            first
+        } else if !in_use(&self.shared[first + 1]) {
+            first + 1
+        } else {
+            first + (fingerprint >> 63) as usize
+        };
         let shared = Rc::new(styles);
-        self.recent.push(shared.clone());
+        self.shared[slot] = Some((fingerprint, shared.clone()));
         RcCharacterStyles::Rc(shared)
     }
 }
@@ -381,12 +563,22 @@ impl CharacterStyles {
         self.italic = None;
         self.link_anchor = None;
     }
+    /// Looks palette colors up in the colors a pane set with OSC 4.
+    pub fn with_palette(mut self, changed_colors: Option<&[Option<AnsiCode>; 256]>) -> Self {
+        let Some(changed_colors) = changed_colors else {
+            return self;
+        };
+        self.foreground = substitute_changed_color(self.foreground, changed_colors);
+        self.background = substitute_changed_color(self.background, changed_colors);
+        self.underline_color = substitute_changed_color(self.underline_color, changed_colors);
+        self
+    }
+
     pub fn update_and_return_diff(
         &mut self,
         new_styles: &CharacterStyles,
-        changed_colors: Option<[Option<AnsiCode>; 256]>,
     ) -> Option<CharacterStyles> {
-        if self == new_styles && changed_colors.is_none() {
+        if self == new_styles {
             return None;
         }
 
@@ -441,18 +633,6 @@ impl CharacterStyles {
         // apply new styles
         *self = new_styles.enable_styled_underlines(self.styled_underlines_enabled);
 
-        if let Some(changed_colors) = changed_colors {
-            if let Some(AnsiCode::ColorIndex(color_index)) = diff.foreground {
-                if let Some(changed_color) = changed_colors[color_index as usize] {
-                    diff.foreground = Some(changed_color);
-                }
-            }
-            if let Some(AnsiCode::ColorIndex(color_index)) = diff.background {
-                if let Some(changed_color) = changed_colors[color_index as usize] {
-                    diff.background = Some(changed_color);
-                }
-            }
-        }
         Some(diff)
     }
     fn reset_ansi(&mut self) {
@@ -470,7 +650,7 @@ impl CharacterStyles {
         self.strike = Some(AnsiCode::Reset);
         // Deliberately don't end link anchor
     }
-    pub fn add_style_from_ansi_params(&mut self, params: &mut ParamsIter) {
+    pub fn add_style_from_ansi_params(&mut self, params: &mut ParameterGroups) {
         while let Some(param) = params.next() {
             match param {
                 [] | [0] => self.reset_ansi(),
@@ -625,6 +805,18 @@ impl CharacterStyles {
             }
         }
     }
+}
+
+fn substitute_changed_color(
+    code: Option<AnsiCode>,
+    changed_colors: &[Option<AnsiCode>; 256],
+) -> Option<AnsiCode> {
+    let index = match code {
+        Some(AnsiCode::ColorIndex(index)) => index,
+        Some(AnsiCode::NamedColor(named)) => named.palette_index(),
+        _ => return code,
+    };
+    changed_colors[index as usize].or(code)
 }
 
 impl Display for CharacterStyles {
@@ -1062,6 +1254,38 @@ impl TerminalCharacter {
             character,
             styles,
             packed: character.width().unwrap_or(0) as u32 & 0xff,
+        }
+    }
+
+    #[inline]
+    pub fn append_plain_ascii(
+        columns: &mut Vec<TerminalCharacter>,
+        run: &[u8],
+        styles: &RcCharacterStyles,
+    ) {
+        let count = run.len();
+        if columns.capacity() - columns.len() < count {
+            columns.reserve(count);
+        }
+        let start = columns.len();
+        unsafe {
+            let destination = columns.as_mut_ptr().add(start);
+            let mut index = 0;
+            while index < count {
+                destination.add(index).write(TerminalCharacter {
+                    character: *run.get_unchecked(index) as char,
+                    styles: std::ptr::read(styles),
+                    packed: 1,
+                });
+                index += 1;
+            }
+            if let RcCharacterStyles::Rc(shared) = styles {
+                let pointer = Rc::as_ptr(shared);
+                for _ in 0..count {
+                    Rc::increment_strong_count(pointer);
+                }
+            }
+            columns.set_len(start + count);
         }
     }
 

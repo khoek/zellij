@@ -1377,6 +1377,7 @@ impl TryFrom<ProtobufPluginCommand> for PluginCommand {
                             payload.startup_card.as_deref(),
                             payload.disconnect_others,
                         ),
+                        remote_url: None,
                     }))
                 },
                 _ => Err("Mismatched payload for SwitchSession"),
@@ -1981,6 +1982,7 @@ impl TryFrom<ProtobufPluginCommand> for PluginCommand {
                     )) => match toggle_pane_embed_or_eject_payload.pane_id {
                         Some(pane_id) => Ok(PluginCommand::TogglePaneEmbedOrEjectForPaneId(
                             pane_id.try_into()?,
+                            toggle_pane_embed_or_eject_payload.show_and_focus,
                         )),
                         _ => Err("Malformed toggle_pane_embed_or_eject_payload payload"),
                     },
@@ -2778,6 +2780,7 @@ impl TryFrom<ProtobufPluginCommand> for PluginCommand {
                                     payload.startup_card.as_deref(),
                                     payload.disconnect_others,
                                 ),
+                                remote_url: None,
                             },
                         ))
                     },
@@ -2945,6 +2948,14 @@ impl TryFrom<ProtobufPluginCommand> for PluginCommand {
                 },
                 _ => Err("Mismatched payload for DesktopIntegration"),
             },
+            Some(CommandName::RemoteConnections) => match protobuf_plugin_command.payload {
+                Some(Payload::RemoteConnectionsPayload(request)) => {
+                    crate::remote::RemoteCommand::from_json(&request)
+                        .map(PluginCommand::RemoteConnections)
+                        .ok_or("Malformed payload for RemoteConnections")
+                },
+                _ => Err("Mismatched payload for RemoteConnections"),
+            },
             Some(CommandName::RegisterSettingsEntry) => match protobuf_plugin_command.payload {
                 Some(Payload::RegisterSettingsEntryPayload(title)) => {
                     Ok(PluginCommand::RegisterSettingsEntry(title))
@@ -2956,6 +2967,12 @@ impl TryFrom<ProtobufPluginCommand> for PluginCommand {
                     return Err("UnregisterSettingsEntry should not have a payload");
                 }
                 Ok(PluginCommand::UnregisterSettingsEntry)
+            },
+            Some(CommandName::RequestDiagnostics) => match protobuf_plugin_command.payload {
+                Some(Payload::RequestDiagnosticsPayload(request)) => {
+                    Ok(PluginCommand::RequestDiagnostics(request.into()))
+                },
+                _ => Err("Mismatched payload for RequestDiagnostics"),
             },
             Some(CommandName::DeleteThemeFile) => match protobuf_plugin_command.payload {
                 Some(Payload::DeleteThemeFilePayload(name)) => {
@@ -4288,14 +4305,17 @@ impl TryFrom<PluginCommand> for ProtobufPluginCommand {
                     },
                 )),
             }),
-            PluginCommand::TogglePaneEmbedOrEjectForPaneId(pane_id) => Ok(ProtobufPluginCommand {
-                name: CommandName::TogglePaneEmbedOrEjectForPaneId as i32,
-                payload: Some(Payload::TogglePaneEmbedOrEjectForPaneIdPayload(
-                    TogglePaneEmbedOrEjectForPaneIdPayload {
-                        pane_id: Some(pane_id.try_into()?),
-                    },
-                )),
-            }),
+            PluginCommand::TogglePaneEmbedOrEjectForPaneId(pane_id, show_and_focus) => {
+                Ok(ProtobufPluginCommand {
+                    name: CommandName::TogglePaneEmbedOrEjectForPaneId as i32,
+                    payload: Some(Payload::TogglePaneEmbedOrEjectForPaneIdPayload(
+                        TogglePaneEmbedOrEjectForPaneIdPayload {
+                            pane_id: Some(pane_id.try_into()?),
+                            show_and_focus,
+                        },
+                    )),
+                })
+            },
             PluginCommand::CloseTabWithIndex(tab_index) => Ok(ProtobufPluginCommand {
                 name: CommandName::CloseTabWithIndex as i32,
                 payload: Some(Payload::CloseTabWithIndexPayload(
@@ -4787,8 +4807,8 @@ impl TryFrom<PluginCommand> for ProtobufPluginCommand {
                 )),
             }),
             PluginCommand::RunAction(action, context) => {
-                let protobuf_action = ProtobufAction::try_from(action)
-                    .map_err(|_| "Failed to convert action to protobuf")?;
+                // The reason it can't: an action with no protobuf form, or a CLI-only one.
+                let protobuf_action = ProtobufAction::try_from(action)?;
 
                 let context_items: Vec<ContextItem> = context
                     .into_iter()
@@ -5191,9 +5211,17 @@ impl TryFrom<PluginCommand> for ProtobufPluginCommand {
                 name: CommandName::UnregisterSettingsEntry as i32,
                 payload: None,
             }),
+            PluginCommand::RequestDiagnostics(request) => Ok(ProtobufPluginCommand {
+                name: CommandName::RequestDiagnostics as i32,
+                payload: Some(Payload::RequestDiagnosticsPayload(request.into())),
+            }),
             PluginCommand::DesktopIntegration(request) => Ok(ProtobufPluginCommand {
                 name: CommandName::DesktopIntegration as i32,
                 payload: Some(Payload::DesktopIntegrationPayload(request)),
+            }),
+            PluginCommand::RemoteConnections(command) => Ok(ProtobufPluginCommand {
+                name: CommandName::RemoteConnections as i32,
+                payload: Some(Payload::RemoteConnectionsPayload(command.to_json())),
             }),
             PluginCommand::DeleteThemeFile { name } => Ok(ProtobufPluginCommand {
                 name: CommandName::DeleteThemeFile as i32,
@@ -6263,6 +6291,38 @@ mod tests {
     }
 
     #[test]
+    fn toggle_pane_embed_or_eject_keeps_its_focus_flag_and_defaults_to_off() {
+        use crate::data::PaneId;
+        for show_and_focus in [false, true] {
+            let original =
+                PluginCommand::TogglePaneEmbedOrEjectForPaneId(PaneId::Terminal(2), show_and_focus);
+            let protobuf: ProtobufPluginCommand = original.try_into().expect("encode");
+            let decoded: PluginCommand = protobuf.try_into().expect("decode");
+            match decoded {
+                PluginCommand::TogglePaneEmbedOrEjectForPaneId(pane_id, decoded_flag) => {
+                    assert_eq!(pane_id, PaneId::Terminal(2));
+                    assert_eq!(decoded_flag, show_and_focus);
+                },
+                other => panic!("expected TogglePaneEmbedOrEjectForPaneId, got {:?}", other),
+            }
+        }
+        let without_flag = ProtobufPluginCommand {
+            name: CommandName::TogglePaneEmbedOrEjectForPaneId as i32,
+            payload: Some(Payload::TogglePaneEmbedOrEjectForPaneIdPayload(
+                TogglePaneEmbedOrEjectForPaneIdPayload {
+                    pane_id: Some(PaneId::Terminal(2).try_into().unwrap()),
+                    ..Default::default()
+                },
+            )),
+        };
+        let decoded: PluginCommand = without_flag.try_into().expect("decode");
+        assert!(matches!(
+            decoded,
+            PluginCommand::TogglePaneEmbedOrEjectForPaneId(PaneId::Terminal(2), false)
+        ));
+    }
+
+    #[test]
     fn set_pane_border_style_protobuf_round_trip() {
         use crate::data::{BorderStyleOverride, LineStyle, PaneId};
         let border_style = BorderStyleOverride {
@@ -6394,7 +6454,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_entries_keep_their_file_path_through_protobuf() {
+    fn theme_entries_keep_their_file_path_and_terminal_colors_through_protobuf() {
         use crate::data::{ConfigBlocks, ThemeEntry, ThemeSource};
         let blocks = ConfigBlocks {
             themes: vec![
@@ -6403,12 +6463,14 @@ mod tests {
                     source: ThemeSource::ThemeFolder,
                     colours: vec!["#102030".to_owned()],
                     file_path: Some("/themes/ocean.kdl".to_owned()),
+                    terminal_colors: vec!["".to_owned(), "#c94922".to_owned()],
                 },
                 ThemeEntry {
                     name: "dracula".to_owned(),
                     source: ThemeSource::BuiltIn,
                     colours: vec![],
                     file_path: None,
+                    terminal_colors: vec![],
                 },
             ],
             ..Default::default()
@@ -6622,6 +6684,10 @@ mod tests {
         for original in [
             PluginCommand::RegisterSettingsEntry("Status bar".to_owned()),
             PluginCommand::UnregisterSettingsEntry,
+            PluginCommand::RequestDiagnostics(crate::diagnostics::DiagnosticsRequest::default()),
+            PluginCommand::RequestDiagnostics(crate::diagnostics::DiagnosticsRequest::new(&[
+                crate::diagnostics::DiagnosticsSection::Panes,
+            ])),
         ] {
             let protobuf: ProtobufPluginCommand = original.clone().try_into().expect("encode");
             let decoded: PluginCommand = protobuf.try_into().expect("decode");
@@ -6918,6 +6984,7 @@ impl From<ConfigBlocks> for ProtobufConfigBlocks {
                     } as i32,
                     colours: theme.colours,
                     file_path: theme.file_path,
+                    terminal_colors: theme.terminal_colors,
                 })
                 .collect(),
         }
@@ -6979,6 +7046,7 @@ impl From<ProtobufConfigBlocks> for ConfigBlocks {
                     },
                     colours: theme.colours,
                     file_path: theme.file_path,
+                    terminal_colors: theme.terminal_colors,
                 })
                 .collect(),
         }

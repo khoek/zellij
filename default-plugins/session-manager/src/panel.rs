@@ -13,7 +13,7 @@ pub const PANEL_SIZE_PIPE: &str = "session_panel_size";
 pub const SHOW_ALL_TEXT: &str = "Show all and previews ›";
 pub const SHOW_ALL_SHORTCUT: &str = "<Ctrl f>";
 pub const CARD_TITLE: &str = "Running Sessions";
-pub const CARD_SHORTCUT: &str = "<F9>";
+pub const CARD_SHORTCUT_WIDTH: usize = 4;
 pub const CARD_MIN_LIST_ROWS: usize = 5;
 pub const CARD_SCROLL_MARGIN: usize = 2;
 pub const NO_OTHER_SESSIONS_TEXT: &str = "No other sessions.";
@@ -66,6 +66,8 @@ pub struct Panel {
     pub opened_at_startup: bool,
     pub attention: Option<GlobalAttention>,
     pub previous_session: Option<String>,
+    pub remote_sessions: BTreeMap<String, crate::remote::RemoteSessionRef>,
+    pub shared_sessions: BTreeMap<String, bool>,
     pub current_session: Option<String>,
     pub preview_pan: PreviewPan,
 }
@@ -390,7 +392,7 @@ impl Panel {
             .max(footer_width + 2)
             .max(
                 graphemes::display_width(&CARD_TITLE)
-                    + graphemes::display_width(&CARD_SHORTCUT)
+                    + CARD_SHORTCUT_WIDTH
                     + 3
                     + graphemes::display_width(&" × "),
             );
@@ -779,10 +781,17 @@ pub fn render_session_tree(
     let attention = panel.attention.clone();
     let previous_session = panel.previous_session.clone();
     let current_session = panel.current_session.clone();
+    let remote_sessions = panel.remote_sessions.clone();
+    let shared_sessions = panel.shared_sessions.clone();
     let session_status = |name: &str| {
         attention
             .as_ref()
-            .and_then(|g| g.session(name))
+            .and_then(|g| match remote_sessions.get(name) {
+                Some(remote) => g.sessions.iter().find(|s| {
+                    s.host_url() == Some(remote.url.as_str()) && s.name == remote.session
+                }),
+                None => g.session(name),
+            })
             .map(|s| s.attention.status)
             .unwrap_or_default()
     };
@@ -797,6 +806,8 @@ pub fn render_session_tree(
         }
         if matches!(row.kind, CachedRowKind::Resurrectable) {
             text.push_str(" · ended");
+        } else if shared_sessions.get(&row.session_name) == Some(&true) {
+            text.push_str(" · shared");
         }
         text
     };
@@ -903,8 +914,19 @@ pub fn render_session_tree(
                 }
                 let name_len = cached_row.session_name.chars().count();
                 name_range = 2..2 + name_len;
+                let machine_len = if remote_sessions.contains_key(&row.session) {
+                    cached_row
+                        .session_name
+                        .split_once('/')
+                        .map(|(machine, _)| machine.chars().count())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 let mut text = style_marker(
-                    Text::from(line).color_range(1, 2..2 + name_len),
+                    Text::from(line)
+                        .color_range(1, 2 + machine_len..2 + name_len)
+                        .color_range(0, 2..2 + machine_len),
                     session_status(&row.session),
                 );
                 let indices: Vec<usize> = cached_row

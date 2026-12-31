@@ -12,6 +12,7 @@ plugins {
     }
     configuration location="zellij:configuration"
     context-menu location="zellij:context-menu"
+    devtools location="zellij:devtools"
     filepicker location="zellij:strider" {
         cwd "/"
     }
@@ -266,15 +267,21 @@ web_client {
 // 
 // grapheme_clusters false
  
+// Only announce this session to the terminal it runs in once that terminal identifies itself as Zellij
+// This is relevant for nested sessions.
+// Default: true
+// 
+// nested_session_host_check false
+ 
 // Whether a focused mirror of a pane in this session may resize that pane's program to the mirror's size, and whether new mirrors opened in this session resize their source pane by default
 // Default: true
 // 
 // mirror_resizes_source_pane false
  
-// The key that gives typing back to a plugin while a live pane view inside it is taking the keyboard
-// Default: the key bound to ToggleSessionCard (F9 if none, a key written twice means pressing it twice quickly)
+// An extra key that gives typing back to a plugin while a live pane view inside it is taking the keyboard
+// Default: not set, Alt Enter, the inbox key or a click outside always do it (a key written twice means pressing it twice quickly)
 // 
-// live_view_release_key "F9"
+// live_view_release_key "Ctrl Alt Home"
 // Whether to make sure a local web server is running when a new Zellij session starts.
 // This web server will allow creating new sessions and attaching to existing ones that have
 // opted in to being shared in the browser.
@@ -343,15 +350,38 @@ web_client {
 // 
 // stacked_pane_list false
  
+// Whether new stacks show their titles in a column (vertical) or in a row (horizontal)
+// Options:
+//   - vertical (Default)
+//   - horizontal
+// 
+// stacked_pane_list_orientation "vertical"
+ 
 // Whether to show tips on startup
 // Default: true
 // 
 // show_startup_tips false
  
+// Whether diagnostics (DevTools, zellij action dump-diagnostics) leave out
+// text from outside Zellij: plugins' arguments, paths, URLs, file names and
+// error details, which stay in Zellij's log, and in DevTools pane titles and
+// tab names. A plugin's own file name or alias remains: check it before
+// sharing a report publicly. Off, every diagnostics reader sees full details,
+// of errors logged earlier too: turn it off only to investigate locally. It
+// is the session's: on while any attached client turns it on.
+// Default: true
+// 
+// redact_diagnostics false
+ 
 // Whether to show release notes on first version run
 // Default: true
 // 
 // show_release_notes false
+ 
+// Whether to offer the desktop integration setup screen when a new session starts
+// Default: true
+// 
+// show_setup_screen false
  
 // Whether to enable mouse hover effects and pane grouping functionality
 // default is true
@@ -410,7 +440,7 @@ web_client {
 // (Requires restart)
 // web_server_port 8082
  
-// A command to run (will be wrapped with sh -c and provided the RESURRECT_COMMAND env variable) 
+// A command to run (will be wrapped with sh -c, or cmd /C on Windows, and provided the RESURRECT_COMMAND env variable) 
 // after Zellij attempts to discover a command inside a pane when resurrecting sessions, the STDOUT
 // of this command will be used instead of the discovered RESURRECT_COMMAND
 // can be useful for removing wrappers around commands

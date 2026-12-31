@@ -108,7 +108,7 @@ impl Screen {
                 tab.write_to_pane_id(&None, bytes, false, pane_id, None, None)?;
             },
             MirrorInput::Paste(bytes) => {
-                tab.paste_to_pane_id(bytes, pane_id, None)?;
+                tab.paste_to_pane_id(bytes, pane_id, None, None)?;
             },
             MirrorInput::Mouse(event) => {
                 tab.send_mouse_event_to_pane_id(pane_id, &event)?;

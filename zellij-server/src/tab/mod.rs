@@ -18,15 +18,16 @@ use std::path::PathBuf;
 use uuid::Uuid;
 use zellij_utils::data::PaneContents;
 use zellij_utils::data::{
-    bar_role_label, bar_shows_mode, BorderStyle, BorderStyleOverride, Direction, HiddenBars,
-    KeyModifier, KeyWithModifier, NewPanePlacement, PaneInfo, PermissionStatus, PermissionType,
-    PluginPermission, RegexHighlight, ResizeStrategy, Style, StyledText, WebSharing,
+    bar_role_label, bar_shows_mode, BareKey, BorderStyle, BorderStyleOverride, Direction,
+    HiddenBars, KeyModifier, KeyWithModifier, NewPanePlacement, PaneInfo, PermissionStatus,
+    PermissionType, PluginPermission, RegexHighlight, ResizeStrategy, Style, StyledText,
+    WebSharing,
 };
 use zellij_utils::errors::prelude::*;
 use zellij_utils::input::command::RunCommand;
 use zellij_utils::input::mouse::MouseEvent;
 use zellij_utils::input::mousebinds::Mousebinds;
-use zellij_utils::input::options::DEFAULT_WORD_SEPARATORS;
+use zellij_utils::input::options::{StackListOrientation, DEFAULT_WORD_SEPARATORS};
 use zellij_utils::position::Position;
 use zellij_utils::position::{Column, Line};
 use zellij_utils::shared::clean_string_from_control_and_linebreak;
@@ -41,7 +42,9 @@ use crate::pty_writer::PtyWriteInstruction;
 use crate::screen::{CopyOptions, GuestModalOutcome, ScreenInstruction, TypedInput};
 use crate::ui::hint_text::{held_hint_variants, HintExitStatus};
 use crate::ui::{
-    loading_indication::LoadingIndication, pane_boundaries_frame::FrameParams,
+    boundaries::boundary_type,
+    loading_indication::LoadingIndication,
+    pane_boundaries_frame::{stack_list_row_filler, FrameParams, StackListEntry},
     pane_contents_and_ui::PaneContentsAndUi,
 };
 use layout_applier::LayoutApplier;
@@ -58,7 +61,9 @@ use crate::{
     panes::nested_session_modal::GuestModalShortcuts,
     panes::sixel::SixelImageStore,
     panes::{FloatingPanes, TiledPanes},
-    panes::{LinkHandler, PaneId, PluginPane, TerminalPane, EMPTY_TERMINAL_CHARACTER},
+    panes::{
+        LinkHandler, PaneId, PluginPane, TerminalCharacter, TerminalPane, EMPTY_TERMINAL_CHARACTER,
+    },
     plugins::PluginInstruction,
     pty::{ClientTabIndexOrPaneId, PtyInstruction, VteBytes},
     thread_bus::ThreadSenders,
@@ -234,6 +239,176 @@ pub type StackListId = usize;
 pub struct StackList {
     pub members: Vec<PaneId>,
     pub visible: PaneId,
+    pub orientation: StackListOrientation,
+}
+
+struct StackListEntryLayout {
+    member: PaneId,
+    x: usize,
+    label_width: usize,
+    width: usize,
+}
+
+struct StackListRowLayout {
+    entries: Vec<StackListEntryLayout>,
+    hidden_before: usize,
+    hidden_after: usize,
+}
+
+fn stack_list_row_overflow_marker(hidden: usize, before: bool) -> String {
+    match (hidden, before) {
+        (0, _) => String::new(),
+        (hidden, true) => format!("‹{} ", hidden),
+        (hidden, false) => format!(" {}›", hidden),
+    }
+}
+
+fn stack_list_row_overflow_width(hidden: usize) -> usize {
+    stack_list_row_overflow_marker(hidden, true).chars().count()
+}
+
+fn layout_stack_list_row(
+    members: &[(PaneId, usize)],
+    selected: usize,
+    cols: usize,
+) -> StackListRowLayout {
+    let empty = StackListRowLayout {
+        entries: vec![],
+        hidden_before: 0,
+        hidden_after: 0,
+    };
+    if members.is_empty() || cols == 0 {
+        return empty;
+    }
+    let natural_width = |label_width: usize| label_width + StackListEntry::ROW_OVERHEAD;
+    let total_width: usize = members
+        .iter()
+        .map(|(_, label_width)| natural_width(*label_width))
+        .sum::<usize>()
+        + members.len()
+        - 1;
+    if total_width <= cols {
+        let mut x = (cols - total_width) / 2;
+        let entries = members
+            .iter()
+            .map(|(member, label_width)| {
+                let width = natural_width(*label_width);
+                let entry = StackListEntryLayout {
+                    member: *member,
+                    x,
+                    label_width: *label_width,
+                    width,
+                };
+                x += width + 1;
+                entry
+            })
+            .collect();
+        return StackListRowLayout { entries, ..empty };
+    }
+    let count = members.len();
+    let selected = selected.min(count - 1);
+    let widths: Vec<usize> = members
+        .iter()
+        .map(|(_, label_width)| natural_width(*label_width))
+        .collect();
+    let before_marker = stack_list_row_overflow_width(selected);
+    let after_marker = stack_list_row_overflow_width(count - 1 - selected);
+    let selected_room = cols.saturating_sub(before_marker + after_marker);
+    if widths[selected] > selected_room {
+        let (member, label_width) = members[selected];
+        let (x, width) = if selected_room == 0 {
+            (0, cols)
+        } else {
+            (before_marker, selected_room)
+        };
+        return StackListRowLayout {
+            entries: vec![StackListEntryLayout {
+                member,
+                x,
+                label_width,
+                width,
+            }],
+            hidden_before: selected,
+            hidden_after: count - 1 - selected,
+        };
+    }
+    let fit = |indices: &mut dyn Iterator<Item = usize>, budget: usize| -> (usize, usize) {
+        let mut used = 0;
+        let mut shown = 0;
+        for index in indices {
+            let needed = widths[index] + 1;
+            if used + needed > budget {
+                break;
+            }
+            used += needed;
+            shown += 1;
+        }
+        (shown, used)
+    };
+    let fill_left = |budget: usize| -> (usize, usize) {
+        let (shown, used) = fit(&mut (0..selected).rev(), budget);
+        if shown < selected {
+            fit(
+                &mut (0..selected).rev(),
+                budget.saturating_sub(before_marker),
+            )
+        } else {
+            (shown, used)
+        }
+    };
+    let fill_right = |budget: usize| -> (usize, usize) {
+        let after_count = count - 1 - selected;
+        let (shown, used) = fit(&mut (selected + 1..count), budget);
+        if shown < after_count {
+            fit(
+                &mut (selected + 1..count),
+                budget.saturating_sub(after_marker),
+            )
+        } else {
+            (shown, used)
+        }
+    };
+    let left_half = (cols - widths[selected]) / 2;
+    let right_half = cols - widths[selected] - left_half;
+    let (mut shown_left, used_left) = fill_left(left_half);
+    let (mut shown_right, used_right) = fill_right(right_half);
+    let mut selected_x = left_half;
+    if shown_left == selected && shown_right < count - 1 - selected {
+        let slack = left_half - used_left;
+        (shown_right, _) = fill_right(right_half + slack);
+        selected_x = used_left;
+    } else if shown_right == count - 1 - selected && shown_left < selected {
+        let slack = right_half - used_right;
+        (shown_left, _) = fill_left(left_half + slack);
+        selected_x = cols - widths[selected] - used_right;
+    }
+    let first = selected - shown_left;
+    let last = selected + shown_right;
+    let mut x = selected_x;
+    let mut entries = vec![];
+    for index in (first..selected).rev() {
+        x -= widths[index] + 1;
+        entries.push((index, x));
+    }
+    entries.reverse();
+    let mut x = selected_x;
+    for index in selected..=last {
+        entries.push((index, x));
+        x += widths[index] + 1;
+    }
+    StackListRowLayout {
+        entries: entries
+            .into_iter()
+            .map(|(index, x)| StackListEntryLayout {
+                member: members[index].0,
+                x,
+                label_width: members[index].1,
+                width: widths[index],
+            })
+            .collect(),
+        hidden_before: first,
+        hidden_after: count - 1 - last,
+    }
 }
 
 impl StackList {
@@ -269,6 +444,9 @@ pub(crate) struct Tab {
     stack_lists: HashMap<StackListId, StackList>,
     stack_list_of_member: HashMap<PaneId, StackListId>,
     stack_list_parked_pairs: HashMap<PaneId, PaneId>,
+    // Classic mutations temporarily dissolve lists, so retain orientation by in-grid stack id.
+    stack_list_orientation_memory: HashMap<usize, StackListOrientation>,
+    stacked_pane_list_orientation: StackListOrientation,
     next_stack_list_id: StackListId,
     stack_list_session_is_mirrored: bool,
     max_panes: Option<usize>,
@@ -291,6 +469,8 @@ pub(crate) struct Tab {
     pending_vte_events: HashMap<u32, Vec<VteBytes>>,
     pub selecting_with_mouse_in_pane: Option<PaneId>, // this is only pub for the tests
     pane_being_resized_with_mouse: Option<PaneResizeState>,
+    // the client whose press started the selection, resize or move held above
+    mouse_gesture_owner: Option<ClientId>,
     link_handler: Rc<RefCell<LinkHandler>>,
     clipboard_provider: ClipboardProvider,
     // TODO: used only to focus the pane when the layout is loaded
@@ -331,6 +511,7 @@ pub(crate) struct Tab {
     last_mouse_activity_time: HashMap<ClientId, Instant>,
     typed_input: TypedInput,
     local_input: HashSet<PaneId>,
+    typed_into: HashSet<PaneId>,
     last_hint_text: HashMap<ClientId, BTreeMap<usize, StyledText>>,
     last_active_pane_scroll: HashMap<ClientId, Option<(usize, usize)>>,
     current_pane_group: Rc<RefCell<PaneGroups>>,
@@ -386,6 +567,9 @@ pub trait Pane {
     fn is_mid_frame(&self) -> bool {
         false
     }
+    fn synchronized_render_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
     fn adjust_input_to_terminal(
         &mut self,
         _key_with_modifier: &Option<KeyWithModifier>,
@@ -393,6 +577,13 @@ pub trait Pane {
         _raw_input_bytes_are_kitty: bool,
         _client_id: Option<ClientId>,
     ) -> Option<AdjustedInput> {
+        None
+    }
+    fn adjust_paste(
+        &mut self,
+        _text: Vec<u8>,
+        _client_id: Option<ClientId>,
+    ) -> Option<AdjustedPaste> {
         None
     }
     fn position_and_size(&self) -> PaneGeom;
@@ -404,6 +595,9 @@ pub trait Pane {
     fn selectable(&self) -> bool;
     fn set_selectable(&mut self, selectable: bool);
     fn request_permissions_from_user(&mut self, _permissions: Option<PluginPermission>) {}
+    fn is_requesting_permissions(&self) -> bool {
+        false
+    }
     fn render(
         &mut self,
         client_id: Option<ClientId>,
@@ -813,6 +1007,15 @@ pub trait Pane {
         // False by default (only terminal-panes support alternate mode)
         false
     }
+    /// Grid and scrollback state for diagnostics. `None` for panes without
+    /// a terminal grid of their own.
+    fn grid_diagnostics(&self) -> Option<zellij_utils::diagnostics::GridDiagnostics> {
+        None
+    }
+    /// How many grids the pane keeps, for diagnostics.
+    fn grid_count(&self) -> usize {
+        0
+    }
     fn hold(&mut self, _exit_status: Option<i32>, _is_first_run: bool, _run_command: RunCommand) {
         // No-op by default, only terminal panes support holding
     }
@@ -853,6 +1056,12 @@ pub trait Pane {
     fn set_title(&mut self, title: String);
     fn update_loading_indication(&mut self, _loading_indication: LoadingIndication) {} // only relevant for plugins
     fn start_loading_indication(&mut self, _loading_indication: LoadingIndication) {} // only relevant for plugins
+    fn start_loading_indication_for_client(
+        &mut self,
+        _client_id: ClientId,
+        _loading_indication: LoadingIndication,
+    ) {
+    }
     fn progress_animation_offset(&mut self) {} // only relevant for plugins
     fn current_title(&self) -> String;
     fn stack_list_entry_label(&self) -> String {
@@ -976,6 +1185,12 @@ pub enum GuestChoiceIndicator {
 }
 
 #[derive(Clone, Debug)]
+pub enum AdjustedPaste {
+    WriteBytesToTerminal(Vec<u8>),
+    PasteToPlugin(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum AdjustedInput {
     WriteBytesToTerminal(Vec<u8>),
     ReRunCommandInThisPane(RunCommand),
@@ -1019,6 +1234,7 @@ impl Tab {
         character_cell_size: Rc<RefCell<Option<SizeInPixels>>>,
         stacked_resize: Rc<RefCell<bool>>,
         stacked_pane_list: Rc<RefCell<bool>>,
+        stacked_pane_list_orientation: StackListOrientation,
         sixel_image_store: Rc<RefCell<SixelImageStore>>,
         kitty_image_store: Rc<RefCell<KittyImageStore>>,
         os_api: Box<dyn ServerOsApi>,
@@ -1133,6 +1349,8 @@ impl Tab {
             stack_lists: HashMap::new(),
             stack_list_of_member: HashMap::new(),
             stack_list_parked_pairs: HashMap::new(),
+            stack_list_orientation_memory: HashMap::new(),
+            stacked_pane_list_orientation,
             next_stack_list_id: 0,
             stack_list_session_is_mirrored: session_is_mirrored,
             name: name.clone(),
@@ -1159,6 +1377,7 @@ impl Tab {
             connected_clients,
             selecting_with_mouse_in_pane: None,
             pane_being_resized_with_mouse: None,
+            mouse_gesture_owner: None,
             link_handler: Rc::new(RefCell::new(LinkHandler::new())),
             clipboard_provider,
             focus_pane_id: None,
@@ -1193,6 +1412,7 @@ impl Tab {
             last_mouse_activity_time: HashMap::new(),
             typed_input: TypedInput::default(),
             local_input: HashSet::new(),
+            typed_into: HashSet::new(),
             last_hint_text: HashMap::new(),
             last_active_pane_scroll: HashMap::new(),
             current_pane_group,
@@ -1268,6 +1488,39 @@ impl Tab {
             None => false,
         }
     }
+    pub fn stack_list_orientation_of_member(
+        &self,
+        pane_id: &PaneId,
+    ) -> Option<StackListOrientation> {
+        self.stack_list_id_of_member(pane_id)
+            .and_then(|stack_list_id| self.stack_lists.get(&stack_list_id))
+            .map(|list| list.orientation)
+    }
+    pub fn position_is_on_stack_list_titles(&self, pane_id: PaneId, point: &Position) -> bool {
+        if self.tiled_panes.fullscreen_is_active() {
+            return false;
+        }
+        let Some(list) = self
+            .stack_list_id_of_member(&pane_id)
+            .and_then(|stack_list_id| self.stack_lists.get(&stack_list_id))
+        else {
+            return false;
+        };
+        let Some(pane) = self.tiled_panes.get_pane(list.visible) else {
+            return false;
+        };
+        let geom = pane.current_geom();
+        let title_rows = match list.orientation {
+            StackListOrientation::Vertical => list.members.len(),
+            StackListOrientation::Horizontal => 1,
+        };
+        let line = point.line();
+        let column = point.column();
+        line >= geom.y as isize
+            && line < (geom.y + title_rows) as isize
+            && column >= geom.x
+            && column < geom.x + geom.cols.as_usize()
+    }
     fn stack_list_member_at_point(&self, pane_id: PaneId, point: &Position) -> PaneId {
         let Some(stack_list_id) = self.stack_list_id_of_member(&pane_id) else {
             return pane_id;
@@ -1279,17 +1532,74 @@ impl Tab {
             return pane_id;
         };
         let geom = pane.current_geom();
-        if point.line() < geom.y as isize {
-            return pane_id;
+        match list.orientation {
+            StackListOrientation::Vertical => {
+                if point.line() < geom.y as isize {
+                    return pane_id;
+                }
+                let rank = (point.line() - geom.y as isize) as usize;
+                list.members.get(rank).copied().unwrap_or(pane_id)
+            },
+            StackListOrientation::Horizontal => {
+                if point.line() != geom.y as isize {
+                    return pane_id;
+                }
+                let offset = pane.get_content_offset();
+                let entry_x = geom.x + offset.left;
+                let entry_cols = geom
+                    .cols
+                    .as_usize()
+                    .saturating_sub(offset.left + offset.right);
+                let column = point.column();
+                if column < entry_x {
+                    return pane_id;
+                }
+                for entry in self.stack_list_row_layout(list, entry_cols).entries {
+                    if (entry_x + entry.x..entry_x + entry.x + entry.width).contains(&column) {
+                        return entry.member;
+                    }
+                }
+                pane_id
+            },
         }
-        let rank = (point.line() - geom.y as isize) as usize;
-        list.members.get(rank).copied().unwrap_or(pane_id)
+    }
+    fn stack_list_member_label_width(&self, list: &StackList, member: &PaneId) -> usize {
+        let pane = if *member == list.visible {
+            self.tiled_panes.get_pane(*member).map(|p| &**p)
+        } else {
+            self.suppressed_panes.get(member).map(|(_, p)| &**p)
+        };
+        pane.map(|p| zellij_utils::graphemes::display_width(&p.stack_list_entry_label()))
+            .unwrap_or(0)
+    }
+    fn stack_list_row_layout(&self, list: &StackList, entry_cols: usize) -> StackListRowLayout {
+        let members: Vec<(PaneId, usize)> = list
+            .members
+            .iter()
+            .map(|member| (*member, self.stack_list_member_label_width(list, member)))
+            .collect();
+        let selected = list.rank_of(&list.visible).unwrap_or(0);
+        layout_stack_list_row(&members, selected, entry_cols)
     }
     pub fn suppressed_stack_list_members(&self) -> impl Iterator<Item = (&PaneId, &Box<dyn Pane>)> {
         self.suppressed_panes
             .iter()
             .filter(|(pane_id, _)| self.stack_list_of_member.contains_key(pane_id))
             .map(|(pane_id, (_, pane))| (pane_id, pane))
+    }
+    pub(crate) fn stack_list_orientation_for_serialization(
+        &self,
+        pane_id: &PaneId,
+    ) -> Option<StackListOrientation> {
+        self.stack_list_id_of_member(pane_id)
+            .and_then(|id| self.stack_lists.get(&id))
+            .map(|list| list.orientation)
+            .or_else(|| {
+                self.tiled_panes
+                    .get_pane(*pane_id)
+                    .and_then(|pane| pane.position_and_size().stacked)
+                    .and_then(|id| self.stack_list_orientation_memory.get(&id).copied())
+            })
     }
     pub fn tiled_pane_serialization_geoms(&self) -> HashMap<PaneId, PaneGeom> {
         let expanded_geoms = self
@@ -1346,7 +1656,12 @@ impl Tab {
     }
     pub fn hidden_stack_list_members_for_serialization(
         &self,
-    ) -> Vec<(PaneId, &Box<dyn Pane>, PaneGeom)> {
+    ) -> Vec<(
+        PaneId,
+        &Box<dyn Pane>,
+        PaneGeom,
+        Option<StackListOrientation>,
+    )> {
         let synthetic_geoms = self.tiled_pane_serialization_geoms();
         let mut hidden_members = vec![];
         for list in self.stack_lists.values() {
@@ -1364,7 +1679,7 @@ impl Tab {
                     .filter(|(is_scrollback_editor, _)| *is_scrollback_editor)
                     .or_else(|| self.suppressed_panes.get(member));
                 if let Some((_, pane)) = resolved_pane {
-                    hidden_members.push((pane.pid(), pane, *member_geom));
+                    hidden_members.push((pane.pid(), pane, *member_geom, Some(list.orientation)));
                 }
             }
         }
@@ -1384,16 +1699,20 @@ impl Tab {
         }
     }
     fn refresh_or_dissolve_stack_list(&mut self, stack_list_id: StackListId) {
-        let (member_count, visible) = match self.stack_lists.get(&stack_list_id) {
-            Some(list) => (list.members.len(), list.visible),
+        let (member_count, visible, orientation) = match self.stack_lists.get(&stack_list_id) {
+            Some(list) => (list.members.len(), list.visible, list.orientation),
             None => return,
         };
         if member_count <= 1 {
             self.dissolve_stack_list(stack_list_id);
         } else {
+            let reserved_rows = match orientation {
+                StackListOrientation::Vertical => member_count + 1,
+                StackListOrientation::Horizontal => 1,
+            };
             self.reserved_top_rows
                 .borrow_mut()
-                .insert(visible, member_count + 1);
+                .insert(visible, reserved_rows);
             self.tiled_panes.reapply_pane_frames();
             self.resize_stack_list_hidden_members(stack_list_id);
         }
@@ -1488,7 +1807,12 @@ impl Tab {
         self.tiled_panes.move_client_focus_to_existing_panes();
         self.set_force_render();
     }
-    fn move_focus_within_stack_list(&mut self, client_id: ClientId, down: bool) -> bool {
+    fn move_focus_within_stack_list(
+        &mut self,
+        client_id: ClientId,
+        down: bool,
+        axis: StackListOrientation,
+    ) -> bool {
         let active_pane_id = match self.tiled_panes.get_active_pane_id(client_id) {
             Some(id) => id,
             None => return false,
@@ -1502,6 +1826,9 @@ impl Tab {
                 Some(l) => l,
                 None => return false,
             };
+            if list.orientation != axis {
+                return false;
+            }
             if list.visible != active_pane_id {
                 return false;
             }
@@ -1522,6 +1849,31 @@ impl Tab {
             }
         };
         self.select_stack_list_member(stack_list_id, target_member, Some(client_id))
+    }
+    pub fn toggle_stack_list_orientation(&mut self, client_id: ClientId) -> bool {
+        match self.tiled_panes.get_active_pane_id(client_id) {
+            Some(active_pane_id) => self.toggle_stack_list_orientation_of_pane(active_pane_id),
+            None => false,
+        }
+    }
+    pub fn toggle_stack_list_orientation_of_pane(&mut self, pane_id: PaneId) -> bool {
+        let stack_list_id = match self.stack_list_id_of_member(&pane_id) {
+            Some(id) => id,
+            None => return false,
+        };
+        match self.stack_lists.get_mut(&stack_list_id) {
+            Some(list) => {
+                list.orientation = match list.orientation {
+                    StackListOrientation::Vertical => StackListOrientation::Horizontal,
+                    StackListOrientation::Horizontal => StackListOrientation::Vertical,
+                };
+            },
+            None => return false,
+        }
+        self.refresh_or_dissolve_stack_list(stack_list_id);
+        self.set_force_render();
+        self.set_should_clear_display_before_rendering();
+        true
     }
     fn close_stack_list_member(&mut self, id: PaneId, exit_status: Option<i32>) -> bool {
         match self.remove_stack_list_member(id) {
@@ -1667,8 +2019,8 @@ impl Tab {
         }
     }
     fn degroupify(&mut self, stack_list_id: StackListId) {
-        let (members, visible) = match self.stack_lists.get(&stack_list_id) {
-            Some(list) => (list.members.clone(), list.visible),
+        let (members, visible, orientation) = match self.stack_lists.get(&stack_list_id) {
+            Some(list) => (list.members.clone(), list.visible, list.orientation),
             None => return,
         };
         let n = members.len();
@@ -1680,6 +2032,10 @@ impl Tab {
         if geoms.len() != n {
             log::error!("degroupify: could not compute classic stack geoms");
             return;
+        }
+        if let Some(classic_stack_id) = geoms.first().and_then(|g| g.stacked) {
+            self.stack_list_orientation_memory
+                .insert(classic_stack_id, orientation);
         }
         for (i, member) in members.iter().enumerate() {
             let mut geom = geoms[i];
@@ -1741,11 +2097,19 @@ impl Tab {
                     .push((geom.y, *id, is_expanded));
             }
         }
+        let single_member_stacks: HashSet<_> = stacks
+            .iter()
+            .filter_map(|(id, members)| (members.len() == 1).then_some(*id))
+            .collect();
         let mut converted_any = false;
-        for (_stack_id, mut members) in stacks {
+        for (stack_id, mut members) in stacks {
             if members.len() < 2 {
                 continue;
             }
+            let orientation = self
+                .stack_list_orientation_memory
+                .remove(&stack_id)
+                .unwrap_or(self.stacked_pane_list_orientation);
             members.sort_by_key(|(y, _, _)| *y);
             let representative = members[0].1;
             let rect = match self.tiled_panes.position_and_size_of_stack(&representative) {
@@ -1794,11 +2158,14 @@ impl Tab {
                 StackList {
                     members: ordered_ids,
                     visible,
+                    orientation,
                 },
             );
             self.refresh_or_dissolve_stack_list(stack_list_id);
             converted_any = true;
         }
+        self.stack_list_orientation_memory
+            .retain(|id, _| single_member_stacks.contains(id));
         if converted_any {
             self.set_force_render();
             self.set_should_clear_display_before_rendering();
@@ -1835,6 +2202,35 @@ impl Tab {
                 let _ = resize_pty!(pane, self.os_api, self.senders, self.character_cell_size);
             }
         }
+    }
+    fn stack_list_row_filler(
+        &self,
+        row_layout: &StackListRowLayout,
+        entry_cols: usize,
+        stack_is_focused: bool,
+    ) -> Vec<TerminalCharacter> {
+        let mut row = vec![EMPTY_TERMINAL_CHARACTER; entry_cols];
+        let mut place = |text: &str, x: usize| {
+            for (offset, character) in stack_list_row_filler(text, &self.style, stack_is_focused)
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(cell) = row.get_mut(x + offset) {
+                    *cell = character;
+                }
+            }
+        };
+        for entry in row_layout.entries.iter().skip(1) {
+            place(boundary_type::VERTICAL, entry.x - 1);
+        }
+        let before = stack_list_row_overflow_marker(row_layout.hidden_before, true);
+        let after = stack_list_row_overflow_marker(row_layout.hidden_after, false);
+        let after_width = after.chars().count();
+        if before.chars().count() + after_width <= entry_cols {
+            place(&before, 0);
+            place(&after, entry_cols - after_width);
+        }
+        row
     }
     fn render_stack_list_headers(
         &mut self,
@@ -1885,28 +2281,70 @@ impl Tab {
             let widest_member_title = list
                 .members
                 .iter()
-                .filter_map(|member| {
-                    if *member == list.visible {
-                        self.tiled_panes.get_pane(*member).map(|p| &**p)
-                    } else {
-                        self.suppressed_panes.get(member).map(|(_, p)| &**p)
-                    }
-                })
-                .map(|pane| zellij_utils::graphemes::display_width(&pane.stack_list_entry_label()))
+                .map(|member| self.stack_list_member_label_width(&list, member))
                 .max()
                 .unwrap_or(0);
             let stack_is_focused = active_panes.values().any(|p_id| *p_id == list.visible);
-            for (rank, member) in list.members.iter().enumerate() {
+            let entries = match list.orientation {
+                StackListOrientation::Vertical => list
+                    .members
+                    .iter()
+                    .map(|member| StackListEntryLayout {
+                        member: *member,
+                        x: 0,
+                        label_width: widest_member_title,
+                        width: entry_cols,
+                    })
+                    .collect(),
+                StackListOrientation::Horizontal => {
+                    let row_layout = self.stack_list_row_layout(&list, entry_cols);
+                    let filler =
+                        self.stack_list_row_filler(&row_layout, entry_cols, stack_is_focused);
+                    let mut covered = vec![false; entry_cols];
+                    for entry in &row_layout.entries {
+                        for column in entry.x..(entry.x + entry.width).min(entry_cols) {
+                            covered[column] = true;
+                        }
+                    }
+                    let mut column = 0;
+                    while column < entry_cols {
+                        if covered[column] {
+                            column += 1;
+                            continue;
+                        }
+                        let gap_start = column;
+                        while column < entry_cols && !covered[column] {
+                            column += 1;
+                        }
+                        output.add_character_chunks_to_multiple_clients(
+                            vec![CharacterChunk::new(
+                                filler[gap_start..column].to_vec(),
+                                entry_x + gap_start,
+                                rect.y,
+                            )],
+                            connected_clients.iter().copied(),
+                            None,
+                        )?;
+                    }
+                    row_layout.entries
+                },
+            };
+            for (rank, entry) in entries.iter().enumerate() {
                 let mut header_geom = rect;
-                header_geom.x = entry_x;
-                header_geom.cols.set_inner(entry_cols);
-                header_geom.y = rect.y + rank;
+                header_geom.x = entry_x + entry.x;
+                header_geom.cols.set_inner(entry.width);
+                header_geom.y = rect.y
+                    + if list.orientation == StackListOrientation::Vertical {
+                        rank
+                    } else {
+                        0
+                    };
                 header_geom.rows = Dimension::fixed(1);
                 header_geom.stacked = None;
-                let pane_box = if *member == list.visible {
-                    self.tiled_panes.get_pane_mut(*member)
+                let pane_box = if entry.member == list.visible {
+                    self.tiled_panes.get_pane_mut(entry.member)
                 } else {
-                    self.suppressed_panes.get_mut(member).map(|(_, p)| p)
+                    self.suppressed_panes.get_mut(&entry.member).map(|(_, p)| p)
                 };
                 let pane_box = match pane_box {
                     Some(p) => p,
@@ -1933,9 +2371,10 @@ impl Tab {
                 );
                 pane_contents_and_ui.set_frame_geom_override(Some(header_geom));
                 pane_contents_and_ui.set_stack_list_entry(
-                    Some(widest_member_title),
-                    *member == list.visible,
+                    Some(entry.label_width),
+                    entry.member == list.visible,
                     stack_is_focused,
+                    list.orientation == StackListOrientation::Horizontal,
                 );
                 for (client_id, client_mode) in &client_modes {
                     pane_contents_and_ui.render_pane_frame(
@@ -1947,17 +2386,19 @@ impl Tab {
                     )?;
                 }
             }
-            let mut padding_row = Vec::with_capacity(entry_cols);
-            for _ in 0..entry_cols {
-                padding_row.push(EMPTY_TERMINAL_CHARACTER);
+            if list.orientation == StackListOrientation::Vertical {
+                let mut padding_row = Vec::with_capacity(entry_cols);
+                for _ in 0..entry_cols {
+                    padding_row.push(EMPTY_TERMINAL_CHARACTER);
+                }
+                let padding_chunk =
+                    CharacterChunk::new(padding_row, entry_x, rect.y + list.members.len());
+                output.add_character_chunks_to_multiple_clients(
+                    vec![padding_chunk],
+                    connected_clients.iter().copied(),
+                    None,
+                )?;
             }
-            let padding_chunk =
-                CharacterChunk::new(padding_row, entry_x, rect.y + list.members.len());
-            output.add_character_chunks_to_multiple_clients(
-                vec![padding_chunk],
-                connected_clients.iter().copied(),
-                None,
-            )?;
         }
         Ok(())
     }
@@ -2010,7 +2451,9 @@ impl Tab {
             new_plugin_ids,
             client_id,
         ) {
-            Ok(should_show_floating_panes) => {
+            Ok((should_show_floating_panes, stack_orientations)) => {
+                self.stack_list_orientation_memory
+                    .extend(stack_orientations);
                 if should_show_floating_panes
                     && !self.floating_panes.panes_are_visible()
                     && self.floating_panes.has_selectable_panes()
@@ -2105,7 +2548,9 @@ impl Tab {
             retain_existing_plugin_panes,
             client_id,
         ) {
-            Ok(should_show_floating_panes) => {
+            Ok((should_show_floating_panes, stack_orientations)) => {
+                self.stack_list_orientation_memory
+                    .extend(stack_orientations);
                 if should_show_floating_panes
                     && !self.floating_panes.panes_are_visible()
                     && self.floating_panes.has_selectable_panes()
@@ -2273,7 +2718,9 @@ impl Tab {
             .with_grapheme_clusters(self.grapheme_clusters)
             .apply_tiled_panes_layout_to_existing_panes(&layout_candidate);
             match application_res {
-                Ok(panes_were_floated) => {
+                Ok((panes_were_floated, stack_orientations)) => {
+                    self.stack_list_orientation_memory
+                        .extend(stack_orientations);
                     if panes_were_floated {
                         self.swap_layouts.set_is_floating_damaged();
                         self.floating_panes.set_force_render();
@@ -2518,7 +2965,10 @@ impl Tab {
         if !self.single_pane_titles() {
             return None;
         }
-        let (_, pane) = self.get_selectable_tiled_content_panes().next()?;
+        let (pane_id, pane) = self.get_selectable_tiled_content_panes().next()?;
+        if self.pane_is_stack_list_member(pane_id) {
+            return None;
+        }
         let (position, length) = pane.scroll_position();
         if position > 0 || length > 0 {
             Some((position, length))
@@ -2621,9 +3071,7 @@ impl Tab {
             } else {
                 None
             };
-            if is_last_connected_client {
-                self.forget_held_mouse_gestures();
-            }
+            self.forget_mouse_gestures_held_by(client_id, is_last_connected_client);
         }
         let was_dimmed = self.dimmed_clients.contains(&client_id);
         self.mode_info.borrow_mut().remove(&client_id);
@@ -2638,6 +3086,13 @@ impl Tab {
             self.set_force_render();
         }
     }
+    // The release that would end a gesture goes wherever its client is now, so a gesture
+    // started by a client that leaves this tab would otherwise swallow the next press here
+    fn forget_mouse_gestures_held_by(&mut self, client_id: ClientId, no_client_is_left: bool) {
+        if no_client_is_left || self.mouse_gesture_owner == Some(client_id) {
+            self.forget_held_mouse_gestures();
+        }
+    }
     fn forget_held_mouse_gestures(&mut self) {
         if let Some(pane_id) = self.selecting_with_mouse_in_pane.take() {
             if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
@@ -2646,6 +3101,12 @@ impl Tab {
         }
         self.pane_being_resized_with_mouse = None;
         self.floating_panes.forget_pane_being_moved_with_mouse();
+        self.mouse_gesture_owner = None;
+    }
+    fn tab_wide_mouse_gesture_is_held(&self) -> bool {
+        self.selecting_with_mouse_in_pane.is_some()
+            || self.pane_being_resized_with_mouse.is_some()
+            || self.floating_panes.pane_is_being_moved_with_mouse()
     }
     pub fn drain_connected_clients(
         &mut self,
@@ -2667,6 +3128,8 @@ impl Tab {
             .remove(&client_id)
             .unwrap_or_else(|| self.default_mode_info.clone());
         self.connected_clients.borrow_mut().remove(&client_id);
+        let no_client_is_left = self.connected_clients.borrow().is_empty();
+        self.forget_mouse_gestures_held_by(client_id, no_client_is_left);
         self.pane_drawings.remove(&client_id);
         self.mouse_click_tracker.remove(&client_id);
         (client_id, client_mode_info)
@@ -2763,6 +3226,31 @@ impl Tab {
         }
         Ok(())
     }
+    pub fn move_pane_between_layers(
+        &mut self,
+        pane_id: PaneId,
+        client_id: Option<ClientId>,
+    ) -> Result<()> {
+        let client_id =
+            client_id.filter(|client_id| self.connected_clients.borrow().contains(client_id));
+        let was_floating = self.floating_panes.panes_contain(&pane_id);
+        self.toggle_pane_embed_or_floating_for_pane_id(pane_id, client_id)?;
+        let is_floating = self.floating_panes.panes_contain(&pane_id);
+        if was_floating && !is_floating && self.tiled_panes.panes_contain(&pane_id) {
+            self.hide_floating_panes();
+            match client_id {
+                Some(client_id) => self.tiled_panes.focus_pane(pane_id, client_id),
+                None => self.tiled_panes.focus_pane_for_all_clients(pane_id),
+            }
+        } else if !was_floating && is_floating {
+            self.show_floating_panes();
+            match client_id {
+                Some(client_id) => self.floating_panes.focus_pane(pane_id, client_id),
+                None => self.floating_panes.focus_pane_for_all_clients(pane_id),
+            }
+        }
+        Ok(())
+    }
     pub fn toggle_floating_panes(
         &mut self,
         client_id: Option<ClientId>,
@@ -2815,12 +3303,21 @@ impl Tab {
         Ok(())
     }
     fn normalize_invoked_with_for_default_shell(&self, invoked_with: Option<Run>) -> Option<Run> {
-        let default_shell_run_command = Run::Command(RunCommand {
-            command: self.default_shell.clone(),
-            use_terminal_title: true,
-            ..Default::default()
-        });
-        if invoked_with == Some(default_shell_run_command) {
+        // The default shell started in a given folder (as with `new-pane --cwd`) is still the
+        // default shell: the pane's folder is tracked apart from what it runs.
+        let is_default_shell = match &invoked_with {
+            Some(Run::Command(run_command)) => {
+                *run_command
+                    == RunCommand {
+                        command: self.default_shell.clone(),
+                        cwd: run_command.cwd.clone(),
+                        use_terminal_title: true,
+                        ..Default::default()
+                    }
+            },
+            _ => false,
+        };
+        if is_default_shell {
             None
         } else {
             invoked_with
@@ -4510,6 +5007,19 @@ impl Tab {
             pane.set_is_nested_guest(is_nested_guest);
         }
     }
+    pub fn is_pane_requesting_permissions(&self, pane_id: PaneId) -> bool {
+        self.tiled_panes
+            .get_pane(pane_id)
+            .or_else(|| self.floating_panes.get_pane(pane_id))
+            .or_else(|| {
+                self.suppressed_panes
+                    .values()
+                    .find(|s_p| s_p.1.pid() == pane_id)
+                    .map(|s_p| &s_p.1)
+            })
+            .map(|pane| pane.is_requesting_permissions())
+            .unwrap_or(false)
+    }
     pub fn is_pane_nested_guest(&self, pane_id: PaneId) -> bool {
         if let Some(pane) = self
             .tiled_panes
@@ -4799,7 +5309,7 @@ impl Tab {
         }
         // Clear the pause and pull out any bytes that were buffered
         // while it waited for the host reply.
-        let buffered = if let Some(terminal_output) = self
+        let (buffered, is_scrolled) = if let Some(terminal_output) = self
             .tiled_panes
             .get_pane_mut(PaneId::Terminal(pid))
             .or_else(|| self.floating_panes.get_pane_mut(PaneId::Terminal(pid)))
@@ -4810,12 +5320,25 @@ impl Tab {
                     .map(|s_p| &mut s_p.1)
             }) {
             terminal_output.clear_forward_pause();
-            terminal_output.drain_pending_pty_input()
+            (
+                terminal_output.drain_pending_pty_input(),
+                terminal_output.is_scrolled(),
+            )
         } else {
             // Pane closed between forward dispatch and reply arrival.
             return Ok(());
         };
-        if !buffered.is_empty() {
+        if buffered.is_empty() {
+            return Ok(());
+        }
+        if is_scrolled {
+            // Defer replay until the pane reaches the bottom. These bytes predate output
+            // queued by handle_pty_bytes while scrolled, so prepend them to preserve order.
+            self.pending_vte_events
+                .entry(pid)
+                .or_default()
+                .insert(0, buffered);
+        } else {
             self.process_pty_bytes(pid, buffered)
                 .with_context(err_context)?;
         }
@@ -5035,16 +5558,56 @@ impl Tab {
         &mut self,
         bytes: Vec<u8>,
         pane_id: PaneId,
+        client_id: Option<ClientId>,
         completion: Option<NotificationEnd>,
-    ) -> Result<()> {
-        let bracketed_paste_begin = vec![27, 91, 50, 48, 48, 126];
-        let bracketed_paste_end = vec![27, 91, 50, 48, 49, 126];
-        let bytes = without_paste_markers(bytes);
-
-        self.write_to_pane_id(&None, bracketed_paste_begin, false, pane_id, None, None)?;
-        self.write_to_pane_id(&None, bytes, false, pane_id, None, None)?;
-        self.write_to_pane_id(&None, bracketed_paste_end, false, pane_id, None, completion)?;
-        Ok(())
+    ) -> Result<bool> {
+        let err_context = || format!("failed to paste to pane with id {pane_id:?}");
+        if let (PaneId::Plugin(plugin_id), Some(client_id)) = (pane_id, client_id) {
+            if self.live_views.borrow().is_captured(plugin_id, client_id)
+                && self.live_view_focus(client_id) == Some(pane_id)
+            {
+                self.live_views.borrow_mut().send_paste(client_id, bytes);
+                drop(completion);
+                return Ok(false);
+            }
+        }
+        let pane = self
+            .floating_panes
+            .get_mut(&pane_id)
+            .or_else(|| self.tiled_panes.get_pane_mut(pane_id))
+            .or_else(|| self.suppressed_panes.get_mut(&pane_id).map(|p| &mut p.1))
+            .ok_or_else(|| anyhow!("failed to find pane with id {pane_id:?}"))
+            .with_context(err_context)?;
+        match (pane_id, pane.adjust_paste(bytes, client_id)) {
+            (PaneId::Terminal(terminal_id), Some(AdjustedPaste::WriteBytesToTerminal(bytes))) => {
+                if client_id.is_some() {
+                    self.typed_input.record(terminal_id, Instant::now());
+                    self.local_input.insert(pane_id);
+                    self.typed_into.insert(pane_id);
+                }
+                self.senders
+                    .send_to_pty_writer(PtyWriteInstruction::Write(bytes, terminal_id, completion))
+                    .with_context(err_context)?;
+            },
+            (PaneId::Plugin(plugin_id), Some(AdjustedPaste::PasteToPlugin(text))) => {
+                self.senders
+                    .send_to_plugin(PluginInstruction::Update(vec![(
+                        Some(plugin_id),
+                        client_id,
+                        Event::PastedText(text),
+                    )]))
+                    .with_context(err_context)?;
+            },
+            _ => {
+                if let Some(mut completion) = completion {
+                    completion.set_exit_status(1);
+                    completion.set_error_message(format!(
+                        "pane {pane_id:?} does not accept pastes right now"
+                    ));
+                }
+            },
+        }
+        Ok(false)
     }
 
     pub fn send_mouse_event_to_pane_id(
@@ -5094,7 +5657,12 @@ impl Tab {
     pub fn note_typed_input(&mut self, pane_id: PaneId) {
         if let PaneId::Terminal(terminal_id) = pane_id {
             self.typed_input.record(terminal_id, Instant::now());
+            self.typed_into.insert(pane_id);
         }
+    }
+
+    pub fn take_typed_into(&mut self) -> HashSet<PaneId> {
+        std::mem::take(&mut self.typed_into)
     }
 
     pub fn paste_to_active_terminal(
@@ -5102,21 +5670,43 @@ impl Tab {
         bytes: Vec<u8>,
         client_id: ClientId,
         completion: Option<NotificationEnd>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let err_context = || format!("failed to paste to active terminal for client {client_id}");
+        self.clear_search(client_id);
+        self.mouse_help_text_visible.clear();
         if let Some(PaneId::Plugin(plugin_id)) = self.live_view_focus(client_id) {
             if self.live_views.borrow().is_captured(plugin_id, client_id) {
                 self.live_views.borrow_mut().send_paste(client_id, bytes);
                 drop(completion);
-                return Ok(());
+                return Ok(false);
             }
+        }
+        if self.is_sync_panes_active() {
+            let mut pane_ids = self.get_static_and_floating_pane_ids();
+            pane_ids.extend(
+                self.stack_list_of_member
+                    .keys()
+                    .filter(|member| self.pane_is_hidden_stack_list_member(member))
+                    .copied(),
+            );
+            for pane_id in pane_ids {
+                let excluded = self
+                    .get_pane_with_id(pane_id)
+                    .map(|pane| pane.exclude_from_sync())
+                    .unwrap_or(true);
+                if !excluded {
+                    self.paste_to_pane_id(bytes.clone(), pane_id, Some(client_id), None)
+                        .non_fatal();
+                }
+            }
+            drop(completion);
+            return Ok(false);
         }
         let active_pane_id = self
             .get_active_pane_id(client_id)
             .ok_or_else(|| anyhow!("no active pane for client {client_id}"))
             .with_context(err_context)?;
-        self.local_input.insert(active_pane_id);
-        self.paste_to_pane_id(bytes, active_pane_id, completion)
+        self.paste_to_pane_id(bytes, active_pane_id, Some(client_id), completion)
     }
 
     pub fn write_to_pane_id(
@@ -5168,6 +5758,13 @@ impl Tab {
             }
         }
 
+        let more_than_enter = !key_with_modifier
+            .as_ref()
+            .map(|key| key.bare_key == BareKey::Enter && key.has_no_modifiers())
+            .unwrap_or(false)
+            && raw_input_bytes
+                .iter()
+                .any(|byte| *byte != b'\r' && *byte != b'\n');
         match pane_id {
             PaneId::Terminal(active_terminal_id) => {
                 match active_pane.adjust_input_to_terminal(
@@ -5180,6 +5777,9 @@ impl Tab {
                         if client_id.is_some() {
                             self.typed_input.record(active_terminal_id, Instant::now());
                             self.local_input.insert(pane_id);
+                            if more_than_enter {
+                                self.typed_into.insert(pane_id);
+                            }
                         }
                         self.senders
                             .send_to_pty_writer(PtyWriteInstruction::Write(
@@ -5454,33 +6054,52 @@ impl Tab {
     pub fn are_floating_panes_visible(&self) -> bool {
         self.floating_panes.panes_are_visible()
     }
+    // Fullscreen dissolves stack lists into in-grid stacks, which makes focus walk their
+    // members on the up/down axis regardless of the orientation the list was built with.
+    // Leave fullscreen for the length of the move so the lists are re-formed and the same
+    // orientation rules as outside fullscreen apply, then expand the pane we landed on.
+    fn move_focus_fullscreen(&mut self, client_id: ClientId, direction: Direction) -> bool {
+        let covers_ui = self.tiled_panes.fullscreen_covers_ui();
+        self.tiled_panes.unset_fullscreen();
+        self.sync_stacked_pane_list_mode();
+        let moved = match direction {
+            Direction::Left => self.move_focus_left(client_id).unwrap_or(false),
+            Direction::Right => self.move_focus_right(client_id).unwrap_or(false),
+            Direction::Up => self.move_focus_up(client_id).unwrap_or(false),
+            Direction::Down => self.move_focus_down(client_id).unwrap_or(false),
+        };
+        self.dissolve_stack_lists_for_classic_mutation();
+        self.tiled_panes
+            .reenter_active_pane_fullscreen(client_id, covers_ui);
+        moved
+    }
     pub fn focus_pane_left_fullscreen(&mut self, client_id: ClientId) -> bool {
         if !self.is_fullscreen_active() {
             return false;
         }
 
-        return self.tiled_panes.focus_pane_left_fullscreen(client_id);
+        self.move_focus_fullscreen(client_id, Direction::Left)
     }
     pub fn focus_pane_right_fullscreen(&mut self, client_id: ClientId) -> bool {
         if !self.is_fullscreen_active() {
             return false;
         }
 
-        return self.tiled_panes.focus_pane_right_fullscreen(client_id);
+        self.move_focus_fullscreen(client_id, Direction::Right)
     }
     pub fn focus_pane_up_fullscreen(&mut self, client_id: ClientId) -> bool {
         if !self.is_fullscreen_active() {
             return false;
         }
 
-        return self.tiled_panes.focus_pane_up_fullscreen(client_id);
+        self.move_focus_fullscreen(client_id, Direction::Up)
     }
     pub fn focus_pane_down_fullscreen(&mut self, client_id: ClientId) -> bool {
         if !self.is_fullscreen_active() {
             return false;
         }
 
-        return self.tiled_panes.focus_pane_down_fullscreen(client_id);
+        self.move_focus_fullscreen(client_id, Direction::Down)
     }
     pub fn switch_next_pane_fullscreen(&mut self, client_id: ClientId) {
         if !self.is_fullscreen_active() {
@@ -6113,6 +6732,15 @@ impl Tab {
             if self.tiled_panes.fullscreen_is_active() {
                 return Ok(self.focus_pane_left_fullscreen(client_id));
             }
+            if self.stacked_pane_list_is_active()
+                && self.move_focus_within_stack_list(
+                    client_id,
+                    false,
+                    StackListOrientation::Horizontal,
+                )
+            {
+                return Ok(true);
+            }
             Ok(self.tiled_panes.move_focus_left(client_id))
         }
     }
@@ -6135,7 +6763,11 @@ impl Tab {
                 return Ok(self.focus_pane_down_fullscreen(client_id));
             }
             if self.stacked_pane_list_is_active()
-                && self.move_focus_within_stack_list(client_id, true)
+                && self.move_focus_within_stack_list(
+                    client_id,
+                    true,
+                    StackListOrientation::Vertical,
+                )
             {
                 return Ok(true);
             }
@@ -6161,7 +6793,11 @@ impl Tab {
                 return Ok(self.focus_pane_up_fullscreen(client_id));
             }
             if self.stacked_pane_list_is_active()
-                && self.move_focus_within_stack_list(client_id, false)
+                && self.move_focus_within_stack_list(
+                    client_id,
+                    false,
+                    StackListOrientation::Vertical,
+                )
             {
                 return Ok(true);
             }
@@ -6186,6 +6822,15 @@ impl Tab {
             }
             if self.tiled_panes.fullscreen_is_active() {
                 return Ok(self.focus_pane_right_fullscreen(client_id));
+            }
+            if self.stacked_pane_list_is_active()
+                && self.move_focus_within_stack_list(
+                    client_id,
+                    true,
+                    StackListOrientation::Horizontal,
+                )
+            {
+                return Ok(true);
             }
             Ok(self.tiled_panes.move_focus_right(client_id))
         }
@@ -7049,8 +7694,7 @@ impl Tab {
     ) -> Result<()> {
         let err_context = || format!("failed to edit scrollback for client {client_id}");
 
-        let mut file = temp_dir();
-        file.push(format!("{}.dump", Uuid::new_v4()));
+        let file = private_scrollback_dump_path();
         self.dump_active_terminal_screen(
             Some(String::from(file.to_string_lossy())),
             client_id,
@@ -7076,8 +7720,7 @@ impl Tab {
     ) -> Result<()> {
         let err_context = || format!("failed to edit scrollback for client {client_id}");
 
-        let mut file = temp_dir();
-        file.push(format!("{}.dump", Uuid::new_v4()));
+        let file = private_scrollback_dump_path();
         self.dump_with_ansi_active_terminal_screen(
             Some(String::from(file.to_string_lossy())),
             client_id,
@@ -7103,8 +7746,7 @@ impl Tab {
     ) -> Result<()> {
         if let PaneId::Terminal(_terminal_pane_id) = pane_id {
             self.make_hidden_stack_list_member_visible(pane_id);
-            let mut file = temp_dir();
-            file.push(format!("{}.dump", Uuid::new_v4()));
+            let file = private_scrollback_dump_path();
             self.dump_terminal_screen(Some(String::from(file.to_string_lossy())), pane_id, true)
                 .non_fatal();
             let line_number = self
@@ -7128,8 +7770,7 @@ impl Tab {
     ) -> Result<()> {
         if let PaneId::Terminal(_terminal_pane_id) = pane_id {
             self.make_hidden_stack_list_member_visible(pane_id);
-            let mut file = temp_dir();
-            file.push(format!("{}.dump", Uuid::new_v4()));
+            let file = private_scrollback_dump_path();
             self.dump_with_ansi_terminal_screen(
                 Some(String::from(file.to_string_lossy())),
                 pane_id,
@@ -7893,6 +8534,7 @@ impl Tab {
         &mut self,
         pid: u32,
         loading_indication: LoadingIndication,
+        client_id: Option<ClientId>,
     ) {
         if let Some(plugin_pane) = self
             .tiled_panes
@@ -7905,7 +8547,12 @@ impl Tab {
                     .map(|s_p| &mut s_p.1)
             })
         {
-            plugin_pane.start_loading_indication(loading_indication);
+            match client_id {
+                Some(client_id) => {
+                    plugin_pane.start_loading_indication_for_client(client_id, loading_indication)
+                },
+                None => plugin_pane.start_loading_indication(loading_indication),
+            }
         }
     }
     pub fn progress_plugin_loading_offset(&mut self, pid: u32) {
@@ -8689,7 +9336,7 @@ impl Tab {
         &mut self,
         terminal_pane_id: u32,
         completion_tx: Option<NotificationEnd>,
-    ) {
+    ) -> bool {
         let pane_id = PaneId::Terminal(terminal_pane_id);
         match self
             .floating_panes
@@ -8705,8 +9352,10 @@ impl Tab {
                         command_to_rerun,
                         completion_tx,
                     ));
+                    true
                 } else {
-                    log::error!("Pane is still running!")
+                    log::error!("Pane is still running!");
+                    false
                 }
             },
             None => {
@@ -8714,6 +9363,7 @@ impl Tab {
                     "Failed to find terminal pane with id {} to rerun in tab",
                     terminal_pane_id
                 );
+                false
             },
         }
     }
@@ -9478,22 +10128,58 @@ impl Tab {
     }
 }
 
-fn without_paste_markers(mut bytes: Vec<u8>) -> Vec<u8> {
-    const MARKERS: [&[u8]; 2] = [b"\x1b[200~", b"\x1b[201~"];
+fn private_scrollback_dump_path() -> PathBuf {
+    let session_name = zellij_utils::envs::get_session_name().unwrap_or_default();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut attempts_left = 3;
     loop {
-        let found = MARKERS.iter().find_map(|marker| {
-            bytes
-                .windows(marker.len())
-                .position(|window| window == *marker)
-                .map(|start| (start, marker.len()))
-        });
-        match found {
-            Some((start, len)) => {
-                bytes.drain(start..start + len);
+        // the first 12 hex digits of a v4 UUID are random
+        let id = Uuid::new_v4().simple().to_string();
+        let file = temp_dir().join(scrollback_dump_file_name(&session_name, &id[..12]));
+        attempts_left -= 1;
+        match options.open(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts_left > 0 => {
+                continue
             },
-            None => return bytes,
+            Err(e) => {
+                log::warn!("failed to create scrollback dump file {:?}: {}", file, e);
+                return file;
+            },
+            Ok(_) => return file,
         }
     }
+}
+
+fn scrollback_dump_file_name(session_name: &str, id: &str) -> String {
+    // the file name goes to the editor as an argument, through cmd.exe for a `.cmd` editor
+    let mut name = String::new();
+    for c in session_name.chars() {
+        let c = if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            c
+        } else {
+            '_'
+        };
+        if name.len() + c.len_utf8() > 64 {
+            break;
+        }
+        name.push(c);
+    }
+    if name.is_empty() {
+        format!("zellij-scrollback-{}.dump", id)
+    } else {
+        format!("zellij-scrollback-{}-{}.dump", name, id)
+    }
+}
+
+pub fn without_control_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes.retain(|byte| !matches!(byte, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f));
+    bytes
 }
 
 pub fn pane_rect_for_pane(
