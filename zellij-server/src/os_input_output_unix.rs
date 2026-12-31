@@ -26,9 +26,10 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 use zellij_utils::{errors::prelude::*, input::command::RunCommand};
@@ -45,10 +46,11 @@ struct RawFdAsyncReader {
     pending: Option<File>,
     /// Populated on first `read()` inside the Tokio runtime.
     async_fd: Option<AsyncFd<File>>,
+    drained: mpsc::Sender<()>,
 }
 
 impl RawFdAsyncReader {
-    fn new(fd: RawFd) -> io::Result<Self> {
+    fn new(fd: RawFd, drained: mpsc::Sender<()>) -> io::Result<Self> {
         // Set O_NONBLOCK so AsyncFd can use epoll correctly
         let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd) };
         let flags = fcntl(borrowed_fd, FcntlArg::F_GETFL)
@@ -62,6 +64,7 @@ impl RawFdAsyncReader {
         Ok(Self {
             pending: Some(file),
             async_fd: None,
+            drained,
         })
     }
 
@@ -107,13 +110,18 @@ fn read_available(fd: RawFd, max: usize) -> Result<Vec<u8>, io::Error> {
 impl AsyncReader for RawFdAsyncReader {
     async fn read_chunk(&mut self, max: usize) -> Result<Vec<u8>, io::Error> {
         let async_fd = self.get_async_fd()?;
-        loop {
+        let end = loop {
             let mut guard = async_fd.readable().await?;
             match guard.try_io(|inner| read_available(inner.get_ref().as_raw_fd(), max)) {
-                Ok(result) => return result,
+                Ok(Ok(bytes)) if !bytes.is_empty() => return Ok(bytes),
+                Ok(end) => break end,
                 Err(_would_block) => continue,
             }
-        }
+        };
+        // The next read only starts once the previous bytes have been queued to Screen.
+        // A closed PTY reports either EOF or EIO, depending on the platform.
+        let _ = self.drained.send(());
+        end
     }
 }
 
@@ -297,6 +305,13 @@ impl UnixPtyBackend {
         // disappear between opening a suspended pane's PTY and starting its command.
         let mut terminals = self.terminals.lock().to_anyhow()?;
         let terminal = terminals.entry(terminal_id).or_default();
+        let (drained, reader_done) = mpsc::channel();
+        let quit_cb = Box::new(move |pane_id, status, command| {
+            // ClosePane snapshots the final screen. Bound the wait in case a descendant
+            // inherited the slave PTY and keeps it open after the command exits.
+            let _ = reader_done.recv_timeout(Duration::from_secs(1));
+            quit_cb(pane_id, status, command);
+        });
         let (pid_primary, child_fd) = handle_terminal(
             cmd,
             failover_cmd,
@@ -308,7 +323,7 @@ impl UnixPtyBackend {
         )?;
         terminal.fd = Some(pid_primary);
         let async_reader = Box::new(
-            RawFdAsyncReader::new(pid_primary)
+            RawFdAsyncReader::new(pid_primary, drained)
                 .map_err(|e| anyhow::anyhow!("failed to create async reader: {}", e))?,
         ) as Box<dyn AsyncReader>;
         Ok((async_reader, child_fd))
@@ -472,19 +487,23 @@ mod tests {
             )
             .unwrap();
         let mut output = Vec::new();
-        while !output.contains(&b'\n') {
-            output.extend(
-                tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_chunk(1024))
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), reader.read_chunk(1024))
+                .await
+                .unwrap()
+            {
+                Ok(bytes) if bytes.is_empty() => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Ok(bytes) => {
+                    assert_eq!(exit_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    output.extend(bytes);
+                },
+                Err(error) => panic!("terminal read failed: {error}"),
+            }
         }
         assert_eq!(String::from_utf8(output).unwrap().trim(), "40 120");
         assert_eq!(
-            exit_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap(),
+            exit_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Some(0)
         );
         backend.clear_terminal_id(terminal_id);
@@ -495,7 +514,8 @@ mod tests {
         let mut fds = [0 as libc::c_int; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let mut writer = unsafe { File::from_raw_fd(fds[1]) };
-        let mut reader = RawFdAsyncReader::new(fds[0]).expect("reader");
+        let (drained, reader_done) = mpsc::channel();
+        let mut reader = RawFdAsyncReader::new(fds[0], drained).expect("reader");
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -521,8 +541,10 @@ mod tests {
             assert_eq!(collected, b"abcdefghij");
 
             drop(writer);
+            assert_eq!(reader_done.try_recv(), Err(mpsc::TryRecvError::Empty));
             let eof = reader.read_chunk(65536).await.unwrap();
             assert!(eof.is_empty());
+            reader_done.try_recv().unwrap();
         });
     }
 
